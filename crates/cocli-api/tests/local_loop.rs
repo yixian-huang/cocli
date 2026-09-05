@@ -2426,6 +2426,40 @@ async fn bridge_agents_can_create_and_organize_persistent_subjects() {
 }
 
 #[tokio::test]
+async fn product_mode_defaults_to_task_and_switches_installation_wide() {
+    let store = Store::in_memory().await.expect("store should open");
+    let app = router(store, Arc::new(FakeRuntime));
+
+    let (status, body) = json_request(app.clone(), "GET", "/api/product", json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["product_mode"], "task");
+
+    let (put_status, put_body) = json_request(
+        app.clone(),
+        "PUT",
+        "/api/product",
+        json!({"product_mode": "customize"}),
+    )
+    .await;
+    assert_eq!(put_status, StatusCode::OK);
+    assert_eq!(put_body["product_mode"], "customize");
+
+    let (again_status, again) = json_request(app.clone(), "GET", "/api/product", json!({})).await;
+    assert_eq!(again_status, StatusCode::OK);
+    assert_eq!(again["product_mode"], "customize");
+
+    let (bad_status, bad) = json_request(
+        app,
+        "PUT",
+        "/api/product",
+        json!({"product_mode": "scheduler"}),
+    )
+    .await;
+    assert_eq!(bad_status, StatusCode::BAD_REQUEST);
+    assert_eq!(bad["error"], "product_mode must be task or customize");
+}
+
+#[tokio::test]
 async fn skills_routes_complete_the_local_import_install_and_refresh_loop() {
     let source = tempdir().expect("skill source should create");
     std::fs::create_dir_all(source.path().join("scripts")).expect("scripts should create");

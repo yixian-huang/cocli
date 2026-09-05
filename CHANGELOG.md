@@ -23,7 +23,7 @@ prebuilt GitHub Release archives.
   operations with an operation-history API.
 - Portable backup, preflight, and restore (`backup --portable`, `preflight`,
   `restore`) for versioned `cocli-portable-backup` bundles: checksummed
-  `manifest.json` plus sanitized `state.sqlite3`, schema 12 → 19 migration,
+  `manifest.json` plus sanitized `state.sqlite3`, schema 12 → 20 migration,
   a fresh installation identity, and fail-closed replay of pre-restore Skill
   or MCP apply. Desired-state Skill/MCP profiles and bindings survive;
   installation row, Bridge tokens, working-state, in-flight deliveries, live
@@ -48,6 +48,10 @@ prebuilt GitHub Release archives.
 - User-scoped `scripts/install.sh` / `scripts/install.ps1` (unsigned SHA-256;
   `COCLI_ARTIFACT_DIR` until GitHub Releases exist) and
   `scripts/smoke-installed.sh`.
+- Installation-level product shell (`GET`/`PUT /api/product`, schema 20
+  `product.mode` on `cocli_installation`). New installs default to Task.
+  Installs that already have Skill or MCP profile rows keep Customize until
+  the user switches. Skill/MCP governance tables are unchanged.
 
 ### Fixed
 
@@ -71,6 +75,11 @@ prebuilt GitHub Release archives.
   the primary surfaces; Tasks are optional coordination disclosure, not a peer
   tab. Empty Channels invite a first message or an Agent invite, not a Task
   board or Goal field. Bridge Task APIs are unchanged.
+- Task shell hides global Skills/MCP workspaces from Agent navigation.
+  Channel empty states and the member count open invite/membership as the
+  primary collaboration action. Customize still exposes Skills/MCP diagnostics.
+- Local client converges Channels and Agents into one Chats list. Direct
+  Agent conversation uses the same full-pane chat chrome as a Channel.
 
 ### Removed
 

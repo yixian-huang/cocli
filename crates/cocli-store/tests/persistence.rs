@@ -2,7 +2,8 @@ use std::path::PathBuf;
 
 use chrono::Utc;
 use cocli_store::{
-    AgentLifecycleStatus, AgentStatus, MemoryNamespace, MessageRole, Store, WorkspaceProviderKey,
+    AgentLifecycleStatus, AgentStatus, MemoryNamespace, MessageRole, ProductMode, Store,
+    WorkspaceProviderKey,
 };
 use sqlx_core::query::query;
 use sqlx_core::query_scalar::query_scalar;
@@ -701,5 +702,59 @@ async fn workspaces_attach_to_agent_or_channel_owners() {
             .expect("workspace list should work")
             .len(),
         1
+    );
+}
+
+#[tokio::test]
+async fn product_mode_defaults_to_task_and_round_trips() {
+    let store = Store::in_memory().await.expect("store should open");
+    assert_eq!(
+        store
+            .product_mode()
+            .await
+            .expect("product mode should load"),
+        ProductMode::Task
+    );
+    assert_eq!(
+        store
+            .set_product_mode(ProductMode::Customize)
+            .await
+            .expect("product mode should persist"),
+        ProductMode::Customize
+    );
+    assert_eq!(
+        store
+            .product_mode()
+            .await
+            .expect("product mode should reload"),
+        ProductMode::Customize
+    );
+}
+
+#[tokio::test]
+async fn portable_restore_keeps_customize_when_governance_profiles_exist() {
+    let store = Store::in_memory().await.expect("store should open");
+    store
+        .create_skill_profile(serde_json::json!({"profile": "existing-governance"}))
+        .await
+        .expect("skill profile should persist");
+    assert_eq!(
+        store
+            .product_mode()
+            .await
+            .expect("fresh install stays task"),
+        ProductMode::Task
+    );
+
+    store
+        .prepare_portable_restore()
+        .await
+        .expect("portable restore should assign a new installation");
+    assert_eq!(
+        store
+            .product_mode()
+            .await
+            .expect("restored install with governance rows keeps Customize"),
+        ProductMode::Customize
     );
 }

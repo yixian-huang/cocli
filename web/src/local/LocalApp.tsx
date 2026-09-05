@@ -42,6 +42,7 @@ import {
   type AgentOperation,
   type PendingDelivery,
   type DeliveryState,
+  type ProductMode,
 } from './api'
 import { LocalSelect } from './LocalSelect'
 import { LocalHistoryWorkspace } from './LocalHistoryWorkspace'
@@ -70,6 +71,18 @@ type WorkspaceView =
   | 'skills'
   | 'mcp'
   | 'settings'
+
+function isAgentWorkspaceView(view: WorkspaceView): boolean {
+  return view === 'agent'
+    || view === 'agent-memory'
+    || view === 'history'
+    || view === 'skills'
+    || view === 'mcp'
+}
+
+function isConversationLayout(view: WorkspaceView): boolean {
+  return view === 'chat' || view === 'members' || view === 'agent'
+}
 
 interface LiveTurn {
   agentId: string
@@ -145,6 +158,7 @@ function resolveInitialTheme(): LocalTheme {
 export function LocalApp() {
   const [language, setLanguage] = useState<LocalLanguage>(resolveInitialLanguage)
   const [theme, setTheme] = useState<LocalTheme>(resolveInitialTheme)
+  const [productMode, setProductMode] = useState<ProductMode>('task')
   const [workspaceView, setWorkspaceView] = useState<WorkspaceView>('chat')
   const [runtimes, setRuntimes] = useState<RuntimeInfo[]>([])
   const [channels, setChannels] = useState<Channel[]>([])
@@ -194,6 +208,7 @@ export function LocalApp() {
   const agentComposerRef = useRef<HTMLFormElement>(null)
   const liveTurnCleanupRef = useRef<Record<string, number>>({})
   const agentLiveTurnCleanupRef = useRef<Record<string, number>>({})
+  const lastWorkViewRef = useRef<WorkspaceView>('chat')
   const t = useCallback(
     (key: LocalCopyKey, values?: Record<string, string | number>) =>
       translate(language, key, values),
@@ -268,15 +283,17 @@ export function LocalApp() {
     let cancelled = false
     async function bootstrap() {
       try {
-        const [nextRuntimes, nextChannels, nextAgents] = await Promise.all([
+        const [nextRuntimes, nextChannels, nextAgents, product] = await Promise.all([
           localApi.listRuntimes(),
           localApi.listChannels(),
           localApi.listAgents(),
+          localApi.getProduct().catch(() => ({ product_mode: 'task' as const })),
         ])
         if (cancelled) return
         setRuntimes(nextRuntimes)
         setChannels(nextChannels)
         setAgents(nextAgents)
+        setProductMode(product.product_mode)
         setActiveChannelId((current) => current ?? nextChannels[0]?.id ?? null)
         setActiveAgentId((current) => current ?? nextAgents[0]?.id ?? null)
         const firstRuntime = nextRuntimes.find((runtime) => runtime.installed)
@@ -293,6 +310,16 @@ export function LocalApp() {
       cancelled = true
     }
   }, [])
+
+  useEffect(() => {
+    if (productMode === 'task' && (workspaceView === 'skills' || workspaceView === 'mcp')) {
+      setWorkspaceView('agent')
+    }
+  }, [productMode, workspaceView])
+
+  useEffect(() => {
+    if (workspaceView !== 'settings') lastWorkViewRef.current = workspaceView
+  }, [workspaceView])
 
   useEffect(() => {
     if (!activeChannelId) {
@@ -615,14 +642,27 @@ export function LocalApp() {
     setModel(runtime?.models[0] ?? '')
   }
 
-  async function createAgent(event: FormEvent) {
+  function openChannelChat(channelId: string) {
+    setActiveChannelId(channelId)
+    setWorkspaceView('chat')
+  }
+
+  function openAgentChat(agentId: string) {
+    setActiveAgentId(agentId)
+    setWorkspaceView('agent')
+  }
+
+  function openChats() {
+    const last = lastWorkViewRef.current
+    setWorkspaceView(last === 'settings' ? 'chat' : last)
+  }
+
+  async function createAgent(event: FormEvent, joinChannel: boolean) {
     event.preventDefault()
     if (!agentName.trim() || !runtimeName) return
     setPending('agent')
     setError(null)
-    const channelIdToJoin = (workspaceView === 'chat' || workspaceView === 'members')
-      ? activeChannelId
-      : null
+    const channelIdToJoin = joinChannel ? activeChannelId : null
     try {
       const agent = await localApi.createAgent({
         ...(channelIdToJoin ? { channel_id: channelIdToJoin } : {}),
@@ -642,6 +682,7 @@ export function LocalApp() {
       setAgentName('')
       setAgentDescription('')
       setAgentInstructions('')
+      if (!channelIdToJoin) setWorkspaceView('agent')
     } catch (nextError) {
       setError(errorMessage(nextError))
     } finally {
@@ -673,6 +714,23 @@ export function LocalApp() {
     setChannelAgents((current) => current.map((agent) => (
       agent.id === updated.id ? updated : agent
     )))
+  }
+
+  async function updateProductMode(mode: ProductMode) {
+    if (mode === productMode) return
+    setPending('product-mode')
+    setError(null)
+    try {
+      const next = await localApi.setProductMode(mode)
+      setProductMode(next.product_mode)
+      if (next.product_mode === 'task' && (workspaceView === 'skills' || workspaceView === 'mcp')) {
+        setWorkspaceView('agent')
+      }
+    } catch (nextError) {
+      setError(errorMessage(nextError))
+    } finally {
+      setPending(null)
+    }
   }
 
   async function setAgentStatus(agentId: string, status: AgentStatus) {
@@ -918,16 +976,24 @@ export function LocalApp() {
   ]
   const showOnboarding = !onboardingSteps.every((step) => step.done)
   const showRuntimeHint = installedRuntimes.length === 0
+  const customizeChrome = productMode === 'customize'
+  const shellView: WorkspaceView =
+    !customizeChrome && (workspaceView === 'skills' || workspaceView === 'mcp')
+      ? 'agent'
+      : workspaceView
   const primarySection: 'channels' | 'agents' | 'settings' =
-    workspaceView === 'settings'
+    shellView === 'settings'
       ? 'settings'
-      : workspaceView === 'agent'
-          || workspaceView === 'agent-memory'
-          || workspaceView === 'history'
-          || workspaceView === 'skills'
-          || workspaceView === 'mcp'
+      : isAgentWorkspaceView(shellView)
         ? 'agents'
         : 'channels'
+  const agentChatStatus = activeAgent
+    ? (agentLiveTurns[activeAgent.id]
+      ? t('agentWorking')
+      : agentReceivesMessages(activeAgent)
+        ? t('agentReceiving')
+        : t('agentPaused'))
+    : ''
 
   return (
     <main className="local-shell">
@@ -940,21 +1006,12 @@ export function LocalApp() {
         <nav className="local-primary-nav" aria-label={t('workspaceNavigation')}>
           <button
             type="button"
-            className={primarySection === 'channels' ? 'active' : ''}
-            aria-current={primarySection === 'channels' ? 'page' : undefined}
-            onClick={() => setWorkspaceView('chat')}
+            className={primarySection !== 'settings' ? 'active' : ''}
+            aria-current={primarySection !== 'settings' ? 'page' : undefined}
+            onClick={() => openChats()}
           >
             <MessageSquare size={14} aria-hidden="true" />
-            {t('channels')}
-          </button>
-          <button
-            type="button"
-            className={primarySection === 'agents' ? 'active' : ''}
-            aria-current={primarySection === 'agents' ? 'page' : undefined}
-            onClick={() => setWorkspaceView('agent')}
-          >
-            <CircleDot size={14} aria-hidden="true" />
-            {t('agents')}
+            {t('chats')}
           </button>
           <button
             type="button"
@@ -1073,7 +1130,7 @@ export function LocalApp() {
             onClick={() => setWorkspaceView('agent')}
           >
             <MessageSquare size={14} aria-hidden="true" />
-            {t('conversation')}
+            {t('chatWorkspace')}
           </button>
           <button
             type="button"
@@ -1091,22 +1148,26 @@ export function LocalApp() {
             <HistoryIcon size={14} aria-hidden="true" />
             {t('historyWorkspace')}
           </button>
-          <button
-            type="button"
-            className={workspaceView === 'skills' ? 'active' : ''}
-            onClick={() => setWorkspaceView('skills')}
-          >
-            <PackageOpen size={14} aria-hidden="true" />
-            {t('skillsWorkspace')}
-          </button>
-          <button
-            type="button"
-            className={workspaceView === 'mcp' ? 'active' : ''}
-            onClick={() => setWorkspaceView('mcp')}
-          >
-            <Network size={14} aria-hidden="true" />
-            {t('mcpWorkspace')}
-          </button>
+          {customizeChrome && (
+            <>
+              <button
+                type="button"
+                className={workspaceView === 'skills' ? 'active' : ''}
+                onClick={() => setWorkspaceView('skills')}
+              >
+                <PackageOpen size={14} aria-hidden="true" />
+                {t('skillsWorkspace')}
+              </button>
+              <button
+                type="button"
+                className={workspaceView === 'mcp' ? 'active' : ''}
+                onClick={() => setWorkspaceView('mcp')}
+              >
+                <Network size={14} aria-hidden="true" />
+                {t('mcpWorkspace')}
+              </button>
+            </>
+          )}
         </nav>
       )}
 
@@ -1162,27 +1223,74 @@ export function LocalApp() {
         </div>
       )}
 
-      {workspaceView === 'chat' || workspaceView === 'members' ? (
+      {isConversationLayout(shellView) ? (
       <div className="local-grid">
-        <aside className="channel-rail" aria-label={t('channelsAndRuntimes')}>
+        <aside className="channel-rail" aria-label={t('subjectsNav')}>
           <section>
             <div className="section-heading">
-              <h2>{t('channels')}</h2>
-              <span>{channels.length}</span>
+              <h2>{t('chats')}</h2>
+              <span>{agents.length + channels.length}</span>
             </div>
-            <nav className="channel-list" aria-label={t('channelsNav')}>
+            <nav className="subject-list" aria-label={t('subjectsNav')}>
+              <button
+                type="button"
+                className={`subject-group${primarySection === 'agents' ? ' active' : ''}`}
+                onClick={() => {
+                  if (agents[0]) openAgentChat(agents[0].id)
+                  else setWorkspaceView('agent')
+                }}
+              >
+                {t('agents')}
+              </button>
+              {agents.map((agent) => {
+                const receiving = agentReceivesMessages(agent)
+                const live = Boolean(agentLiveTurns[agent.id] || liveTurns[agent.id])
+                return (
+                  <button
+                    key={agent.id}
+                    type="button"
+                    className={primarySection === 'agents' && agent.id === activeAgentId ? 'active' : ''}
+                    aria-label={`@${agent.name}`}
+                    onClick={() => openAgentChat(agent.id)}
+                  >
+                    <span
+                      className={`agent-state-dot ${live ? 'working' : receiving ? 'receiving' : 'paused'}`}
+                      aria-hidden="true"
+                    />
+                    <span>
+                      <strong>@{agent.name}</strong>
+                      <small>
+                        {live ? t('agentWorking') : receiving ? t('agentReceiving') : t('agentPaused')}
+                      </small>
+                    </span>
+                  </button>
+                )
+              })}
+              <button
+                type="button"
+                className={`subject-group${primarySection === 'channels' ? ' active' : ''}`}
+                onClick={() => {
+                  if (channels[0]) openChannelChat(channels[0].id)
+                  else setWorkspaceView('chat')
+                }}
+              >
+                {t('channels')}
+              </button>
               {channels.map((channel) => (
                 <button
                   key={channel.id}
                   type="button"
-                  className={channel.id === activeChannelId ? 'active' : ''}
-                  onClick={() => setActiveChannelId(channel.id)}
+                  className={primarySection === 'channels' && channel.id === activeChannelId ? 'active' : ''}
+                  aria-label={`#${channel.name}`}
+                  onClick={() => openChannelChat(channel.id)}
                 >
-                  <span aria-hidden="true">#</span>
-                  {channel.name}
+                  <span className="subject-sigil" aria-hidden="true">#</span>
+                  <span>{channel.name}</span>
                 </button>
               ))}
-              {channels.length === 0 && <p className="quiet-copy">{t('noChannels')}</p>}
+              {agents.length === 0 && channels.length === 0 && (
+                <p className="quiet-copy">{t('noChannels')}</p>
+              )}
             </nav>
             <form className="inline-create" onSubmit={createChannel}>
               <label htmlFor="channel-name">{t('newChannel')}</label>
@@ -1204,6 +1312,46 @@ export function LocalApp() {
                 {t('add')}
               </button>
             </form>
+            {shellView !== 'members' && (
+            <form className="agent-create" onSubmit={(event) => void createAgent(event, false)}>
+              <h3>{t('createStandaloneAgent')}</h3>
+              <label htmlFor="standalone-agent-name">{t('name')}</label>
+              <input
+                id="standalone-agent-name"
+                value={agentName}
+                onChange={(event) => setAgentName(event.target.value)}
+                placeholder={t('agentPlaceholder')}
+                autoComplete="off"
+              />
+              <label htmlFor="standalone-agent-description">{t('description')}</label>
+              <input
+                id="standalone-agent-description"
+                value={agentDescription}
+                onChange={(event) => setAgentDescription(event.target.value)}
+                placeholder={t('agentDescriptionPlaceholder')}
+              />
+              <label htmlFor="standalone-agent-instructions">{t('instructions')}</label>
+              <textarea
+                id="standalone-agent-instructions"
+                value={agentInstructions}
+                onChange={(event) => setAgentInstructions(event.target.value)}
+                placeholder={t('agentInstructionsPlaceholder')}
+                rows={3}
+              />
+              <label htmlFor="standalone-runtime">{t('runtimeLabel')}</label>
+              <LocalSelect
+                id="standalone-runtime"
+                ariaLabel={t('runtimeLabel')}
+                value={runtimeName}
+                options={runtimeOptions}
+                onChange={selectRuntime}
+                placeholder={t('selectOption')}
+              />
+              <button type="submit" disabled={!agentName.trim() || !runtimeName || pending === 'agent'}>
+                {pending === 'agent' ? t('adding') : t('addAgent')}
+              </button>
+            </form>
+            )}
           </section>
 
           <details className="runtime-section advanced-resource-handles">
@@ -1231,7 +1379,7 @@ export function LocalApp() {
           </details>
         </aside>
 
-        {workspaceView === 'chat' ? (
+        {shellView === 'chat' ? (
         <section className="conversation" aria-label={t('conversation')}>
           <header className="conversation-header">
             <div>
@@ -1239,7 +1387,15 @@ export function LocalApp() {
               <h1>{activeChannel ? `# ${activeChannel.name}` : t('chooseChannel')}</h1>
               {activeChannel?.description && <p>{activeChannel.description}</p>}
             </div>
-            {activeChannel && <span>{agentCountLabel}</span>}
+            {activeChannel && (
+              <button
+                type="button"
+                className="channel-members-trigger"
+                onClick={() => setWorkspaceView('members')}
+              >
+                {agentCountLabel}
+              </button>
+            )}
           </header>
 
           <div className="message-stream" aria-live="polite">
@@ -1278,6 +1434,13 @@ export function LocalApp() {
                 <span>02</span>
                 <h2>{t('startConversation')}</h2>
                 <p>{t('startConversationDescription')}</p>
+                {channelAgents.length === 0 && (
+                  <div className="empty-state-actions">
+                    <button type="button" onClick={() => setWorkspaceView('members')}>
+                      {t('inviteAgentCta')}
+                    </button>
+                  </div>
+                )}
               </div>
             )}
             {messages.map((message) => (
@@ -1379,7 +1542,7 @@ export function LocalApp() {
             <p className="composer-shortcut quiet-copy">{t('composerShortcut')}</p>
           </form>
         </section>
-        ) : (
+        ) : shellView === 'members' ? (
         <aside className="agent-panel" aria-label={t('channelAgents')}>
           <div className="section-heading">
             <h2>{t('agents')}</h2>
@@ -1411,12 +1574,9 @@ export function LocalApp() {
                 </dl>
                 <button
                   type="button"
-                  onClick={() => {
-                    setActiveAgentId(agent.id)
-                    setWorkspaceView('agent')
-                  }}
+                  onClick={() => openAgentChat(agent.id)}
                 >
-                  {t('conversation')}
+                  {t('agentDirect')}
                 </button>
                 <button
                   type="button"
@@ -1460,7 +1620,7 @@ export function LocalApp() {
             </div>
           )}
 
-          <form className="agent-create" onSubmit={createAgent}>
+          <form className="agent-create" onSubmit={(event) => void createAgent(event, true)}>
             <h3>{t('addAgent')}</h3>
             <label htmlFor="agent-name">{t('name')}</label>
             <input
@@ -1577,101 +1737,18 @@ export function LocalApp() {
             </details>
           )}
         </aside>
-        )}
-      </div>
-      ) : workspaceView === 'agent' ? (
-        <div className="agent-subject-layout">
-          <aside className="agent-subject-rail" aria-label={t('agents')}>
-            <div className="section-heading">
-              <h2>{t('agents')}</h2>
-              <span>{agents.length}</span>
-            </div>
-            <nav className="agent-subject-list">
-              {agents.map((agent) => (
-                <button
-                  type="button"
-                  key={agent.id}
-                  className={agent.id === activeAgentId ? 'active' : ''}
-                  onClick={() => setActiveAgentId(agent.id)}
-                >
-                  <span className={`agent-state-dot ${agent.lifecycle_status}`} aria-hidden="true" />
-                  <span>
-                    <strong>{agent.name}</strong>
-                    <small>{agent.runtime} · {agent.lifecycle_status}</small>
-                  </span>
-                </button>
-              ))}
-              {agents.length === 0 && <p className="quiet-copy">{t('agentSelect')}</p>}
-            </nav>
-            <form className="agent-create agent-subject-create" onSubmit={createAgent}>
-              <h3>{t('createStandaloneAgent')}</h3>
-              <label htmlFor="standalone-agent-name">{t('name')}</label>
-              <input
-                id="standalone-agent-name"
-                value={agentName}
-                onChange={(event) => setAgentName(event.target.value)}
-                placeholder={t('agentPlaceholder')}
-                autoComplete="off"
-              />
-              <label htmlFor="standalone-agent-description">{t('description')}</label>
-              <input
-                id="standalone-agent-description"
-                value={agentDescription}
-                onChange={(event) => setAgentDescription(event.target.value)}
-                placeholder={t('agentDescriptionPlaceholder')}
-              />
-              <label htmlFor="standalone-agent-instructions">{t('instructions')}</label>
-              <textarea
-                id="standalone-agent-instructions"
-                value={agentInstructions}
-                onChange={(event) => setAgentInstructions(event.target.value)}
-                placeholder={t('agentInstructionsPlaceholder')}
-                rows={3}
-              />
-              <label htmlFor="standalone-runtime">{t('runtimeLabel')}</label>
-              <LocalSelect
-                id="standalone-runtime"
-                ariaLabel={t('runtimeLabel')}
-                value={runtimeName}
-                options={runtimeOptions}
-                onChange={selectRuntime}
-                placeholder={t('selectOption')}
-              />
-              <button type="submit" disabled={!agentName.trim() || !runtimeName || pending === 'agent'}>
-                {pending === 'agent' ? t('adding') : t('addAgent')}
-              </button>
-            </form>
-          </aside>
-
-          <section className="agent-subject-detail" aria-label={t('agentOverview')}>
-            {!activeAgent && (
-              <div className="empty-state">
-                <span>@</span>
-                <h1>{t('agentSelect')}</h1>
+        ) : (
+        <section className="conversation" aria-label={t('agentDirect')}>
+          <header className="conversation-header agent-chat-header">
+            <div className="agent-chat-header-row">
+              <div>
+                <span className="eyebrow">{t('agentDirect')}</span>
+                <h1>{activeAgent ? `@${activeAgent.name}` : t('agentSelect')}</h1>
+                {activeAgent?.description && <p>{activeAgent.description}</p>}
               </div>
-            )}
-            {activeAgent && (
-              <>
-                <header className="agent-subject-header">
-                  <div>
-                    <span className="workspace-eyebrow">{t('agentOverview')}</span>
-                    <h1>@{activeAgent.name}</h1>
-                    <p>{activeAgent.description || activeAgent.instructions || `${activeAgent.runtime} · ${activeAgent.model ?? t('defaultModel')}`}</p>
-                  </div>
-                  <dl>
-                    <div>
-                      <dt>{t('delivery')}</dt>
-                      <dd>
-                        {agentLiveTurns[activeAgent.id]
-                          ? t('agentWorking')
-                          : agentReceivesMessages(activeAgent)
-                            ? t('agentReceiving')
-                            : t('agentPaused')}
-                      </dd>
-                    </div>
-                    <div><dt>{t('runtime')}</dt><dd>{activeAgent.runtime}</dd></div>
-                    <div><dt>{t('model')}</dt><dd>{activeAgent.model ?? t('defaultModel')}</dd></div>
-                  </dl>
+              {activeAgent && (
+                <div className="agent-chat-header-actions">
+                  <span className="channel-members-trigger">{agentChatStatus}</span>
                   <button
                     type="button"
                     className="agent-lifecycle-control"
@@ -1683,196 +1760,229 @@ export function LocalApp() {
                   >
                     {agentReceivesMessages(activeAgent) ? t('pauseAgent') : t('resumeAgent')}
                   </button>
-                </header>
-
-                <section className="agent-direct-conversation">
-                  <header><h2>{t('agentDirect')}</h2></header>
-                  <div className="agent-direct-messages" aria-live="polite">
-                    {agentMessages.length === 0 && Object.keys(agentLiveTurns).length === 0 && (
-                      <p>{t('agentNoMessages')}</p>
-                    )}
-                    {agentMessages.map((message) => (
-                      <article className={`message ${message.role}`} key={message.id}>
-                        <div className="message-meta">
-                          <strong>{message.role === 'user' ? t('you') : activeAgent.name}</strong>
-                          <span>#{message.seq}</span>
-                          <time dateTime={message.created_at}>{formatTime(message.created_at)}</time>
-                        </div>
-                        <p>{message.content}</p>
-                      </article>
-                    ))}
-                    {renderPendingDeliveries(
-                      agentPendingDeliveries,
-                      new Map([[activeAgent.id, activeAgent.name]]),
-                    )}
-                    {Object.values(agentLiveTurns).map((turn) => (
-                      <article className={`live-turn ${turn.phase}`} key={`agent-live-${turn.agentId}`}>
-                        <header>
-                          <div>
-                            <CircleDot size={14} aria-hidden="true" />
-                            <strong>{activeAgent.name}</strong>
-                          </div>
-                          <div className="live-turn-actions">
-                            <span>
-                              {turn.phase === 'limited'
-                                ? t('liveLimited')
-                                : turn.phase === 'error' ? t('liveError') : t('liveRunning')}
-                            </span>
-                            {turn.canCancel && (
-                              <button
-                                type="button"
-                                disabled={pending === `cancel-${turn.agentId}`}
-                                onClick={() => void cancelLiveTurn(turn.agentId)}
-                              >
-                                {pending === `cancel-${turn.agentId}` ? t('liveCancelling') : t('liveCancel')}
-                              </button>
-                            )}
-                          </div>
-                        </header>
-                        {turn.thinking && !turn.text && <p className="live-thinking">{turn.thinking}</p>}
-                        {turn.text && <p className="live-output">{turn.text}</p>}
-                        {turn.activity.length > 0 && (
-                          <ul>
-                            {turn.activity.map((activity, index) => (
-                              <li key={`${activity}-${index}`}>
-                                <Wrench size={12} aria-hidden="true" />
-                                {activity}
-                              </li>
-                            ))}
-                          </ul>
-                        )}
-                      </article>
-                    ))}
-                    <div ref={agentMessageEndRef} />
-                  </div>
-                  <form
-                    className="agent-direct-composer"
-                    ref={agentComposerRef}
-                    onSubmit={sendAgentMessage}
-                  >
-                    <textarea
-                      value={agentDraft}
-                      onChange={(event) => setAgentDraft(event.target.value)}
-                      onKeyDown={(event) => onComposerKeyDown(event, agentComposerRef)}
-                      placeholder={t('agentDirectPlaceholder')}
-                      rows={3}
-                    />
-                    <div className="composer-actions">
-                      {!agentReceivesMessages(activeAgent) && (
-                        <button
-                          type="button"
-                          className="composer-secondary"
-                          disabled={pending === activeAgent.id}
-                          onClick={() => void setAgentStatus(activeAgent.id, 'running')}
-                        >
-                          {t('resumeAgent')}
-                        </button>
+                </div>
+              )}
+            </div>
+            {activeAgent && (
+              <details className="agent-chat-about">
+                <summary>{t('agentOverview')}</summary>
+                {!customizeChrome && (
+                  <article>
+                    <h2>{t('capabilities')}</h2>
+                    <p>{t('capabilitiesEmpty')}</p>
+                    <button
+                      type="button"
+                      className="capabilities-ask"
+                      onClick={() => setAgentDraft(t('capabilitiesAskDraft'))}
+                    >
+                      {t('capabilitiesAsk')}
+                    </button>
+                  </article>
+                )}
+                <article>
+                  <h2>{t('currentWork')}</h2>
+                  {agentWorkingState ? (
+                    <>
+                      <strong>{agentWorkingState.summary}</strong>
+                      {agentWorkingState.channel_name && <p>#{agentWorkingState.channel_name}</p>}
+                      {agentWorkingState.next_step_hint && (
+                        <p><b>{t('nextStep')}:</b> {agentWorkingState.next_step_hint}</p>
                       )}
+                    </>
+                  ) : <p>{t('agentIdle')}</p>}
+                </article>
+                <article>
+                  <h2>{t('memberChannels')}</h2>
+                  {agentChannels.length > 0
+                    ? (
+                      <ul>
+                        {agentChannels.map((channel) => (
+                          <li key={channel.id}>
+                            <button
+                              type="button"
+                              className="channel-jump"
+                              onClick={() => openChannelChat(channel.id)}
+                            >
+                              #{channel.name}
+                            </button>
+                          </li>
+                        ))}
+                      </ul>
+                    )
+                    : <p>{t('noChannels')}</p>}
+                </article>
+                <article className="advanced-resource-handles-card">
+                  <details className="advanced-resource-handles" open={agentWorkspaces.length > 0}>
+                    <summary>{t('resourceHandlesAdvanced')}</summary>
+                    <p className="quiet-copy">{t('resourceHandlesHint')}</p>
+                    {agentWorkspaces.length > 0
+                      ? <ul>{agentWorkspaces.map((workspace) => (
+                        <li key={workspace.id}>{workspace.display_name} · {workspace.provider_key}{workspace.portable_locator ? ` · ${workspace.portable_locator}` : ''}</li>
+                      ))}</ul>
+                      : <p>{t('noWorkspaces')}</p>}
+                    <form className="workspace-attach-form" onSubmit={attachAgentWorkspace}>
+                      <LocalSelect
+                        id="agent-workspace-kind"
+                        ariaLabel={t('workspaceKind')}
+                        value={workspaceKind}
+                        options={[
+                          { value: 'directory', label: t('workspaceDirectory') },
+                          { value: 'git', label: t('workspaceGit') },
+                          { value: 'external', label: t('workspaceExternal') },
+                          { value: 'managed', label: t('workspaceManaged') },
+                        ]}
+                        onChange={(value) => setWorkspaceKind(value as BuiltInWorkspaceProviderKey)}
+                        placeholder={t('selectOption')}
+                      />
+                      <input
+                        aria-label={t('workspaceLocator')}
+                        value={workspaceLocator}
+                        onChange={(event) => setWorkspaceLocator(event.target.value)}
+                        placeholder={t('workspaceLocatorPlaceholder')}
+                      />
                       <button
                         type="submit"
-                        disabled={
-                          !agentDraft.trim()
-                          || pending === 'agent-message'
-                          || !agentReceivesMessages(activeAgent)
-                        }
+                        disabled={!workspaceLocator.trim() || pending === 'agent-workspace'}
                       >
-                        {pending === 'agent-message' ? t('sending') : t('sendMessage')}
+                        {pending === 'agent-workspace' ? t('adding') : t('attachWorkspace')}
                       </button>
-                    </div>
-                    <p className="composer-shortcut quiet-copy">{t('composerShortcut')}</p>
-                  </form>
-                </section>
-
-                <div className="agent-context-grid">
-                  <article>
-                    <h2>{t('currentWork')}</h2>
-                    {agentWorkingState ? (
-                      <>
-                        <strong>{agentWorkingState.summary}</strong>
-                        {agentWorkingState.channel_name && <p>#{agentWorkingState.channel_name}</p>}
-                        {agentWorkingState.next_step_hint && (
-                          <p><b>{t('nextStep')}:</b> {agentWorkingState.next_step_hint}</p>
-                        )}
-                      </>
-                    ) : <p>{t('agentIdle')}</p>}
-                  </article>
-                  <article>
-                    <h2>{t('memberChannels')}</h2>
-                    {agentChannels.length > 0
-                      ? (
-                        <ul>
-                          {agentChannels.map((channel) => (
-                            <li key={channel.id}>
-                              <button
-                                type="button"
-                                className="channel-jump"
-                                onClick={() => {
-                                  setActiveChannelId(channel.id)
-                                  setWorkspaceView('chat')
-                                }}
-                              >
-                                #{channel.name}
-                              </button>
-                            </li>
-                          ))}
-                        </ul>
-                      )
-                      : <p>{t('noChannels')}</p>}
-                  </article>
-                  <article className="advanced-resource-handles-card">
-                    <details className="advanced-resource-handles" open={agentWorkspaces.length > 0}>
-                      <summary>{t('resourceHandlesAdvanced')}</summary>
-                      <p className="quiet-copy">{t('resourceHandlesHint')}</p>
-                      {agentWorkspaces.length > 0
-                        ? <ul>{agentWorkspaces.map((workspace) => (
-                          <li key={workspace.id}>{workspace.display_name} · {workspace.provider_key}{workspace.portable_locator ? ` · ${workspace.portable_locator}` : ''}</li>
-                        ))}</ul>
-                        : <p>{t('noWorkspaces')}</p>}
-                      <form className="workspace-attach-form" onSubmit={attachAgentWorkspace}>
-                        <LocalSelect
-                          id="agent-workspace-kind"
-                          ariaLabel={t('workspaceKind')}
-                          value={workspaceKind}
-                          options={[
-                            { value: 'directory', label: t('workspaceDirectory') },
-                            { value: 'git', label: t('workspaceGit') },
-                            { value: 'external', label: t('workspaceExternal') },
-                            { value: 'managed', label: t('workspaceManaged') },
-                          ]}
-                          onChange={(value) => setWorkspaceKind(value as BuiltInWorkspaceProviderKey)}
-                          placeholder={t('selectOption')}
-                        />
-                        <input
-                          aria-label={t('workspaceLocator')}
-                          value={workspaceLocator}
-                          onChange={(event) => setWorkspaceLocator(event.target.value)}
-                          placeholder={t('workspaceLocatorPlaceholder')}
-                        />
-                        <button
-                          type="submit"
-                          disabled={!workspaceLocator.trim() || pending === 'agent-workspace'}
-                        >
-                          {pending === 'agent-workspace' ? t('adding') : t('attachWorkspace')}
-                        </button>
-                      </form>
-                    </details>
-                  </article>
-                  <article>
-                    <h2>{t('operationHistory')}</h2>
-                    {agentOperations.length > 0
-                      ? <ul>{agentOperations.slice(0, 5).map((operation) => (
-                        <li key={operation.id}>{operation.action} · {formatTime(operation.created_at)}</li>
-                      ))}</ul>
-                      : <p>{t('noOperations')}</p>}
-                  </article>
-                </div>
-              </>
+                    </form>
+                  </details>
+                </article>
+                <article>
+                  <h2>{t('operationHistory')}</h2>
+                  {agentOperations.length > 0
+                    ? <ul>{agentOperations.slice(0, 5).map((operation) => (
+                      <li key={operation.id}>{operation.action} · {formatTime(operation.created_at)}</li>
+                    ))}</ul>
+                    : <p>{t('noOperations')}</p>}
+                </article>
+              </details>
             )}
-          </section>
-        </div>
-      ) : workspaceView === 'agent-memory' ? (
+          </header>
+
+          <div className="message-stream" aria-live="polite">
+            {!activeAgent && (
+              <div className="empty-state">
+                <span>@</span>
+                <h2>{t('agentSelect')}</h2>
+              </div>
+            )}
+            {activeAgent && agentMessages.length === 0 && Object.keys(agentLiveTurns).length === 0 && (
+              <div className="empty-state">
+                <span>@</span>
+                <h2>{t('agentNoMessages')}</h2>
+              </div>
+            )}
+            {agentMessages.map((message) => (
+              <article className={`message ${message.role}`} key={message.id}>
+                <div className="message-meta">
+                  <strong>{message.role === 'user' ? t('you') : activeAgent?.name}</strong>
+                  <span>#{message.seq}</span>
+                  <time dateTime={message.created_at}>{formatTime(message.created_at)}</time>
+                </div>
+                <p>{message.content}</p>
+              </article>
+            ))}
+            {activeAgent && renderPendingDeliveries(
+              agentPendingDeliveries,
+              new Map([[activeAgent.id, activeAgent.name]]),
+            )}
+            {Object.values(agentLiveTurns).map((turn) => (
+              <article className={`live-turn ${turn.phase}`} key={`agent-live-${turn.agentId}`}>
+                <header>
+                  <div>
+                    <CircleDot size={14} aria-hidden="true" />
+                    <strong>{activeAgent?.name}</strong>
+                  </div>
+                  <div className="live-turn-actions">
+                    <span>
+                      {turn.phase === 'limited'
+                        ? t('liveLimited')
+                        : turn.phase === 'error' ? t('liveError') : t('liveRunning')}
+                    </span>
+                    {turn.canCancel && (
+                      <button
+                        type="button"
+                        disabled={pending === `cancel-${turn.agentId}`}
+                        onClick={() => void cancelLiveTurn(turn.agentId)}
+                      >
+                        {pending === `cancel-${turn.agentId}` ? t('liveCancelling') : t('liveCancel')}
+                      </button>
+                    )}
+                  </div>
+                </header>
+                {turn.thinking && !turn.text && <p className="live-thinking">{turn.thinking}</p>}
+                {turn.text && <p className="live-output">{turn.text}</p>}
+                {turn.activity.length > 0 && (
+                  <ul>
+                    {turn.activity.map((activity, index) => (
+                      <li key={`${activity}-${index}`}>
+                        <Wrench size={12} aria-hidden="true" />
+                        {activity}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </article>
+            ))}
+            <div ref={agentMessageEndRef} />
+          </div>
+
+          <form
+            className="composer"
+            ref={agentComposerRef}
+            onSubmit={sendAgentMessage}
+          >
+            <label htmlFor="agent-message">
+              {activeAgent ? t('messageForAgent', { agent: activeAgent.name }) : t('agentSelect')}
+            </label>
+            <textarea
+              id="agent-message"
+              value={agentDraft}
+              onChange={(event) => setAgentDraft(event.target.value)}
+              onKeyDown={(event) => onComposerKeyDown(event, agentComposerRef)}
+              placeholder={t('agentDirectPlaceholder')}
+              disabled={!activeAgent}
+              rows={3}
+            />
+            <div>
+              <span>
+                {activeAgent && !agentReceivesMessages(activeAgent)
+                  ? t('agentMustBeReceiving')
+                  : t('composerShortcut')}
+              </span>
+              <div className="composer-actions">
+                {activeAgent && !agentReceivesMessages(activeAgent) && (
+                  <button
+                    type="button"
+                    className="composer-secondary"
+                    disabled={pending === activeAgent.id}
+                    onClick={() => void setAgentStatus(activeAgent.id, 'running')}
+                  >
+                    {t('resumeAgent')}
+                  </button>
+                )}
+                <button
+                  type="submit"
+                  disabled={
+                    !activeAgent
+                    || !agentDraft.trim()
+                    || pending === 'agent-message'
+                    || !agentReceivesMessages(activeAgent)
+                  }
+                >
+                  {pending === 'agent-message' ? t('sending') : t('sendMessage')}
+                </button>
+              </div>
+            </div>
+          </form>
+        </section>
+        )}
+      </div>
+      ) : shellView === 'agent-memory' ? (
         <LocalKnowledgeWorkspace agents={agents} t={t} />
-      ) : workspaceView === 'tasks' ? (
+      ) : shellView === 'tasks' ? (
         <LocalTasksWorkspace
           channels={channels}
           agents={agents}
@@ -1880,9 +1990,9 @@ export function LocalApp() {
           onChannelChange={setActiveChannelId}
           t={t}
         />
-      ) : workspaceView === 'knowledge' ? (
+      ) : shellView === 'knowledge' ? (
         <LocalKnowledgeWorkspace agents={agents} t={t} />
-      ) : workspaceView === 'history' ? (
+      ) : shellView === 'history' ? (
         <LocalHistoryWorkspace
           agents={agents}
           onOpenMessage={(channelId, messageId) => {
@@ -1892,16 +2002,49 @@ export function LocalApp() {
           }}
           t={t}
         />
-      ) : workspaceView === 'mcp' ? (
+      ) : customizeChrome && shellView === 'mcp' ? (
         <LocalMcpWorkspace t={t} />
       ) : (
-        workspaceView === 'settings' ? (
+        shellView === 'settings' ? (
           <section className="local-settings-workspace" aria-label={t('settings')}>
             <header className="workspace-section-header">
               <span className="workspace-eyebrow">{t('settings')}</span>
               <h1>{t('settingsTitle')}</h1>
               <p>{t('settingsDescription')}</p>
             </header>
+
+            <article className="settings-panel" aria-labelledby="product-shell-title">
+              <header>
+                <h2 id="product-shell-title">{t('productShellTitle')}</h2>
+                <p>{t('productShellDescription')}</p>
+              </header>
+              <div
+                className="product-mode-toggle"
+                role="group"
+                aria-label={t('productShellTitle')}
+              >
+                <button
+                  type="button"
+                  aria-pressed={productMode === 'task'}
+                  disabled={pending === 'product-mode'}
+                  onClick={() => void updateProductMode('task')}
+                >
+                  {t('productShellTask')}
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={productMode === 'customize'}
+                  disabled={pending === 'product-mode'}
+                  onClick={() => void updateProductMode('customize')}
+                >
+                  {t('productShellCustomize')}
+                </button>
+              </div>
+              <div className="settings-callouts">
+                <p>{t('productShellTaskHint')}</p>
+                <p>{t('productShellCustomizeHint')}</p>
+              </div>
+            </article>
 
             <article className="settings-panel" aria-labelledby="durable-state-title">
               <header>
@@ -1949,8 +2092,15 @@ export function LocalApp() {
               </div>
             </article>
           </section>
-        ) : (
+        ) : customizeChrome ? (
         <LocalSkillsWorkspace agents={agents} t={t} />
+        ) : (
+        <section className="agent-subject-detail" aria-label={t('agentOverview')}>
+          <div className="empty-state">
+            <span>@</span>
+            <h1>{t('agentSelect')}</h1>
+          </div>
+        </section>
         )
       )}
     </main>

@@ -55,6 +55,26 @@ async function addRunningAgent(name = 'builder') {
   expect(screen.getByText(name)).toBeInTheDocument()
 }
 
+async function switchProductShell(mode: 'Task' | 'Customize') {
+  fireEvent.click(screen.getByRole('button', { name: /^Settings$/ }))
+  const button = await screen.findByRole('button', { name: new RegExp(`^${mode}$`) })
+  fireEvent.click(button)
+  await waitFor(() => expect(button).toHaveAttribute('aria-pressed', 'true'))
+}
+
+async function openAgentWorkspace(name = 'builder') {
+  if (screen.queryByRole('heading', { name: 'Settings' })) {
+    fireEvent.click(screen.getByRole('button', { name: /^Chats$/ }))
+  }
+  const direct = screen.queryByRole('button', { name: `@${name}` })
+  if (direct) {
+    fireEvent.click(direct)
+  } else {
+    fireEvent.click(await screen.findByRole('button', { name: /^Agents$/ }))
+  }
+  expect(await screen.findByRole('heading', { name: `@${name}` })).toBeInTheDocument()
+}
+
 describe('LocalApp', () => {
   let mcpApplyRequest: Record<string, unknown> | null = null
   let mcpRollbackRequested = false
@@ -64,6 +84,7 @@ describe('LocalApp', () => {
   })
 
   beforeEach(() => {
+    let productMode: 'task' | 'customize' = 'task'
     let skillInstalled = false
     let governanceProfileCreated = false
     let governanceBound = false
@@ -105,6 +126,16 @@ describe('LocalApp', () => {
     Element.prototype.scrollIntoView = vi.fn()
     vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
       const path = String(input)
+      if (path === '/api/product') {
+        if (init?.method === 'PUT') {
+          const body = JSON.parse(String(init.body ?? '{}')) as { product_mode?: string }
+          if (body.product_mode === 'task' || body.product_mode === 'customize') {
+            productMode = body.product_mode
+          }
+          return jsonResponse({ product_mode: productMode })
+        }
+        return jsonResponse({ product_mode: productMode })
+      }
       if (path === '/api/runtimes') return jsonResponse([runtime])
       if (path === '/api/doctor?force=true') {
         return jsonResponse({
@@ -1790,6 +1821,13 @@ describe('LocalApp', () => {
     expect(screen.getByLabelText('Message in #product-loop')).toBeInTheDocument()
     expect(screen.getByPlaceholderText('Write to the channel…')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Send' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Invite an Agent' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '0 agents' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Invite an Agent' }))
+    expect(screen.getByLabelText('Channel members')).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Invite agent' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /^Conversation$/ }))
+    expect(screen.getByRole('heading', { name: 'Start the conversation' })).toBeInTheDocument()
     expect(screen.queryByLabelText('Task for #product-loop')).not.toBeInTheDocument()
     expect(screen.queryByPlaceholderText('Describe the task, constraints, and expected result…')).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Run task' })).not.toBeInTheDocument()
@@ -1865,16 +1903,21 @@ describe('LocalApp', () => {
     fireEvent.click(within(membersPane).getByRole('button', { name: /conversation/i }))
 
     expect(await screen.findByRole('heading', { name: '@builder' })).toBeInTheDocument()
-    expect(screen.getByRole('heading', { name: 'Direct conversation' })).toBeInTheDocument()
     expect(screen.getByPlaceholderText('Describe the requirement for this Agent…')).toBeInTheDocument()
     expect(screen.getByText('Send this Agent a requirement to begin durable work.')).toBeInTheDocument()
+    const subjectList = screen.getByRole('navigation', { name: 'Channels and Agents' })
+    expect(within(subjectList).getByRole('button', { name: '@builder' })).toBeInTheDocument()
+    expect(within(subjectList).getByRole('button', { name: '#product-loop' })).toBeInTheDocument()
 
     const agentNav = screen.getByRole('navigation', { name: 'Agent workspace' })
     expect(within(agentNav).getByRole('button', { name: /conversation/i })).toHaveClass('active')
     expect(within(agentNav).getByRole('button', { name: /^Memory$/ })).not.toHaveClass('active')
     expect(within(agentNav).getByRole('button', { name: /^History$/ })).not.toHaveClass('active')
-    expect(within(agentNav).getByRole('button', { name: /^Skills$/ })).not.toHaveClass('active')
-    expect(within(agentNav).getByRole('button', { name: /^MCP$/ })).not.toHaveClass('active')
+    expect(within(agentNav).queryByRole('button', { name: /^Skills$/ })).not.toBeInTheDocument()
+    expect(within(agentNav).queryByRole('button', { name: /^MCP$/ })).not.toBeInTheDocument()
+    fireEvent.click(screen.getByText('Agent overview'))
+    expect(screen.getByRole('heading', { name: 'Capabilities' })).toBeInTheDocument()
+    expect(screen.getByText('No extra capabilities yet. Ask this Agent to add one.')).toBeInTheDocument()
     expect(within(agentNav).queryByRole('button', { name: /^Tasks$/ })).not.toBeInTheDocument()
     expect(within(agentNav).queryByRole('button', { name: /^Coordination$/ })).not.toBeInTheDocument()
     expect(screen.queryByRole('heading', { name: 'Coordination' })).not.toBeInTheDocument()
@@ -1884,10 +1927,39 @@ describe('LocalApp', () => {
 
     fireEvent.click(within(agentNav).getByRole('button', { name: /^Memory$/ }))
     expect(await screen.findByRole('heading', { name: 'Knowledge workspace' })).toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: 'Agents' }))
-    expect(await screen.findByRole('heading', { name: 'Direct conversation' })).toBeInTheDocument()
+    fireEvent.click(within(screen.getByRole('navigation', { name: 'Agent workspace' }))
+      .getByRole('button', { name: /^Conversation$/ }))
+    expect(await screen.findByRole('heading', { name: '@builder' })).toBeInTheDocument()
     expect(within(screen.getByRole('navigation', { name: 'Agent workspace' }))
       .getByRole('button', { name: /conversation/i })).toHaveClass('active')
+  })
+
+  it('reveals Skills and MCP chrome only after switching to Customize', async () => {
+    render(<LocalApp />)
+
+    expect(await screen.findByRole('heading', { name: '# product-loop' })).toBeInTheDocument()
+    await addRunningAgent()
+    await openAgentWorkspace()
+    expect(within(screen.getByRole('navigation', { name: 'Agent workspace' }))
+      .queryByRole('button', { name: /^Skills$/ })).not.toBeInTheDocument()
+
+    await switchProductShell('Customize')
+    await openAgentWorkspace()
+    const customizeNav = screen.getByRole('navigation', { name: 'Agent workspace' })
+    expect(within(customizeNav).getByRole('button', { name: /^Skills$/ })).toBeInTheDocument()
+    expect(within(customizeNav).getByRole('button', { name: /^MCP$/ })).toBeInTheDocument()
+    expect(screen.queryByRole('heading', { name: 'Capabilities' })).not.toBeInTheDocument()
+
+    fireEvent.click(within(customizeNav).getByRole('button', { name: /^Skills$/ }))
+    expect(await screen.findByRole('heading', { name: 'Skills workspace' })).toBeInTheDocument()
+
+    await switchProductShell('Task')
+    await openAgentWorkspace()
+    expect(within(screen.getByRole('navigation', { name: 'Agent workspace' }))
+      .queryByRole('button', { name: /^Skills$/ })).not.toBeInTheDocument()
+    expect(screen.queryByRole('heading', { name: 'Skills workspace' })).not.toBeInTheDocument()
+    fireEvent.click(await screen.findByText('Agent overview'))
+    expect(await screen.findByRole('heading', { name: 'Capabilities' })).toBeInTheDocument()
   })
 
   it('does not imply Tasks define the Channel in leftover or leaving copy', async () => {
@@ -2023,9 +2095,10 @@ describe('LocalApp', () => {
       await screen.findByText(/1 Agent\(s\) will receive this message/),
     ).toBeInTheDocument()
 
-    fireEvent.click(screen.getByRole('button', { name: 'Agents' }))
+    await openAgentWorkspace()
     expect(await screen.findByRole('heading', { name: '@builder' })).toBeInTheDocument()
-    expect(screen.getByText('Receiving')).toBeInTheDocument()
+    expect(screen.getAllByText('Receiving').length).toBeGreaterThan(0)
+    fireEvent.click(screen.getByText('Agent overview'))
     fireEvent.click(screen.getByText('Optional resource handles'))
     fireEvent.change(screen.getByLabelText('Resource location'), {
       target: { value: '/tmp/general-purpose-work' },
@@ -2040,12 +2113,12 @@ describe('LocalApp', () => {
     expect(await screen.findByText('direct: Research a non-code topic')).toBeInTheDocument()
 
     fireEvent.click(screen.getByRole('button', { name: 'Pause delivery' }))
-    expect(await screen.findByText('Paused')).toBeInTheDocument()
+    expect((await screen.findAllByText('Paused')).length).toBeGreaterThan(0)
     expect(screen.getByRole('button', { name: 'Send' })).toBeDisabled()
 
     const resumeButtons = screen.getAllByRole('button', { name: 'Resume delivery' })
     fireEvent.click(resumeButtons[0])
-    expect(await screen.findByText('Receiving')).toBeInTheDocument()
+    expect((await screen.findAllByText('Receiving')).length).toBeGreaterThan(0)
   })
 
   it('searches durable local data and exposes a state backup download', async () => {
@@ -2155,8 +2228,9 @@ describe('LocalApp', () => {
 
     expect(await screen.findByRole('heading', { name: '# product-loop' })).toBeInTheDocument()
     await addRunningAgent()
+    await switchProductShell('Customize')
+    await openAgentWorkspace()
 
-    fireEvent.click(screen.getByRole('button', { name: 'Agents' }))
     fireEvent.click(screen.getByRole('button', { name: 'Skills' }))
     expect(await screen.findByRole('heading', { name: 'Skills workspace' })).toBeInTheDocument()
     expect(await screen.findByRole('heading', { name: 'Governance preview' })).toBeInTheDocument()
@@ -2255,7 +2329,9 @@ describe('LocalApp', () => {
     render(<LocalApp />)
 
     expect(await screen.findByRole('heading', { name: '# product-loop' })).toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: 'Agents' }))
+    await switchProductShell('Customize')
+    fireEvent.click(screen.getByRole('button', { name: /^Chats$/ }))
+    fireEvent.click(screen.getByRole('button', { name: /^Agents$/ }))
     fireEvent.click(screen.getByRole('button', { name: 'MCP' }))
 
     expect(await screen.findByRole('heading', { name: 'MCP inventory and doctor' })).toBeInTheDocument()
@@ -2426,7 +2502,7 @@ describe('LocalApp', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Send' }))
     expect(await screen.findByText('echo: Ship the loop')).toBeInTheDocument()
 
-    fireEvent.click(screen.getByRole('button', { name: 'Agents' }))
+    await openAgentWorkspace()
     fireEvent.click(screen.getByRole('button', { name: 'History' }))
     expect(await screen.findByRole('heading', { name: 'Runtime history' })).toBeInTheDocument()
     expect(await screen.findByText('session-1')).toBeInTheDocument()
@@ -2442,7 +2518,7 @@ describe('LocalApp', () => {
     const sourceMessage = screen.getByText('Ship the loop').closest('article')
     expect(sourceMessage).toHaveClass('history-target')
 
-    fireEvent.click(screen.getByRole('button', { name: 'Agents' }))
+    await openAgentWorkspace()
     fireEvent.click(screen.getByRole('button', { name: 'History' }))
     fireEvent.click(await screen.findByRole('button', { name: 'Activity' }))
     expect(await screen.findByText('Recording local history')).toBeInTheDocument()

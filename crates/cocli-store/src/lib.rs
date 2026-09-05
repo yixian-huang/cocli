@@ -54,7 +54,7 @@ pub use workspace::{
 };
 
 /// Latest SQLite schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: i64 = 19;
+pub const CURRENT_SCHEMA_VERSION: i64 = 20;
 
 /// Errors returned by the local SQLite store.
 #[derive(Debug, thiserror::Error)]
@@ -423,6 +423,43 @@ impl AgentStatus {
             _ => Err(StoreError::InvalidValue {
                 kind: "agent status",
                 value,
+            }),
+        }
+    }
+}
+
+/// Installation-wide product shell. Switching chrome does not change subjects.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProductMode {
+    /// Conversation and membership; Skills/MCP stay out of primary nav.
+    Task,
+    /// Environment, Skills, MCP, plan/apply, and diagnostics.
+    Customize,
+}
+
+impl ProductMode {
+    /// Stable persisted / HTTP value.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Task => "task",
+            Self::Customize => "customize",
+        }
+    }
+
+    /// Parses a persisted or HTTP product-mode value.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidValue`] when `value` is not `task` or `customize`.
+    pub fn parse(value: impl AsRef<str>) -> Result<Self, StoreError> {
+        match value.as_ref() {
+            "task" => Ok(Self::Task),
+            "customize" => Ok(Self::Customize),
+            other => Err(StoreError::InvalidValue {
+                kind: "product mode",
+                value: other.to_owned(),
             }),
         }
     }
@@ -1071,12 +1108,14 @@ impl Store {
     pub async fn prepare_portable_restore(&self) -> Result<String, StoreError> {
         sanitize_portable_state(&self.pool, true).await?;
         let installation_id = Uuid::new_v4().to_string();
+        let product_mode = default_product_mode(&self.pool).await?;
         query(
-            "INSERT INTO cocli_installation (singleton, installation_id, created_at) \
-             VALUES (1, ?, ?)",
+            "INSERT INTO cocli_installation (singleton, installation_id, created_at, product_mode) \
+             VALUES (1, ?, ?, ?)",
         )
         .bind(&installation_id)
         .bind(Utc::now())
+        .bind(product_mode)
         .execute(&self.pool)
         .await?;
         Ok(installation_id)
@@ -1086,6 +1125,32 @@ impl Store {
     #[must_use]
     pub fn current_installation_id(&self) -> &str {
         &self.installation_id
+    }
+
+    /// Returns the installation-wide product shell.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the installation row is missing or the stored value is invalid.
+    pub async fn product_mode(&self) -> Result<ProductMode, StoreError> {
+        let value: String =
+            query_scalar("SELECT product_mode FROM cocli_installation WHERE singleton = 1")
+                .fetch_one(&self.pool)
+                .await?;
+        ProductMode::parse(value)
+    }
+
+    /// Sets the installation-wide product shell without changing subjects or data.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the update fails.
+    pub async fn set_product_mode(&self, mode: ProductMode) -> Result<ProductMode, StoreError> {
+        query("UPDATE cocli_installation SET product_mode = ? WHERE singleton = 1")
+            .bind(mode.as_str())
+            .execute(&self.pool)
+            .await?;
+        Ok(mode)
     }
 
     /// Closes all pooled SQLite connections and waits for checked-out handles.
@@ -3877,6 +3942,11 @@ async fn apply_schema(pool: &SqlitePool) -> Result<(), sqlx_core::Error> {
             "skill_governance_managed_scopes",
             include_str!("../migrations/0019_skill_governance_managed_scopes.sql"),
         ),
+        (
+            20,
+            "product_mode",
+            include_str!("../migrations/0020_product_mode.sql"),
+        ),
     ] {
         let applied_name: Option<String> =
             query_scalar("SELECT name FROM cocli_schema_migrations WHERE version = ?")
@@ -3973,15 +4043,33 @@ async fn ensure_installation_id(pool: &SqlitePool) -> Result<String, sqlx_core::
     }
 
     let installation_id = Uuid::new_v4().to_string();
+    let product_mode = default_product_mode(pool).await?;
     query(
-        "INSERT INTO cocli_installation (singleton, installation_id, created_at) \
-         VALUES (1, ?, ?)",
+        "INSERT INTO cocli_installation (singleton, installation_id, created_at, product_mode) \
+         VALUES (1, ?, ?, ?)",
     )
     .bind(&installation_id)
     .bind(Utc::now())
+    .bind(product_mode)
     .execute(pool)
     .await?;
     Ok(installation_id)
+}
+
+async fn default_product_mode(pool: &SqlitePool) -> Result<&'static str, sqlx_core::Error> {
+    let has_governance: i64 = query_scalar(
+        "SELECT CASE WHEN \
+            EXISTS (SELECT 1 FROM skill_profiles LIMIT 1) \
+            OR EXISTS (SELECT 1 FROM mcp_profiles LIMIT 1) \
+         THEN 1 ELSE 0 END",
+    )
+    .fetch_one(pool)
+    .await?;
+    Ok(if has_governance == 1 {
+        ProductMode::Customize.as_str()
+    } else {
+        ProductMode::Task.as_str()
+    })
 }
 
 async fn sanitize_portable_state(

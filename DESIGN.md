@@ -3,9 +3,9 @@
 ## Source of truth
 
 - Status: Active
-- Last refreshed: 2026-07-20
+- Last refreshed: 2026-09-05
 - Primary product surfaces: local web client, local HTTP/Bridge API, persistent Agent runtime
-- Evidence reviewed: `web/src/local/LocalApp.tsx`, `web/src/local/api.ts`, `web/src/local/local.css`, `crates/cocli-store/src/lib.rs`, `crates/cocli-api/src/lib.rs`, `crates/cocli-agent/src/prompt.rs`, `crates/cocli-server/src/runtime.rs`
+- Evidence reviewed: `web/src/local/LocalApp.tsx`, `web/src/local/api.ts`, `web/src/local/local.css`, `crates/cocli-store/src/lib.rs`, `crates/cocli-api/src/lib.rs`, `crates/cocli-agent/src/prompt.rs`, `crates/cocli-server/src/runtime.rs`, `crates/cocli-bridge-config/actions.manifest.json`, Skill/MCP governance docs, Grok Bot 0.18 host/store/room contracts (study only)
 
 This document is the canonical product and interaction contract for cocli. When code, copy, or older roadmap documents disagree with it, this document wins until it is deliberately refreshed.
 
@@ -20,8 +20,9 @@ This document is the canonical product and interaction contract for cocli. When 
 - Goals:
   - Make persistent Agents and Channels the two natural starting points for any domain of work.
   - Let users give a requirement either to a Channel or directly to an Agent.
-  - Let authorized Agents create durable Agents, Channels, and memberships, and optionally use Tasks as coordination primitives.
-  - Preserve identity, memory, organization, and conversation independently of CLI processes and runtime sessions.
+  - Orchestrate several persistent Agents across local CLI Runtimes (Grok, Claude, Cursor, Codex, and others) without replacing those CLIs' own loops.
+  - Let authorized Agents create durable Agents, Channels, and memberships, talk to each other through Channels, and optionally use Tasks as coordination primitives.
+  - Preserve identity, memory, organization, conversation, and per-Agent environment independently of CLI processes and runtime sessions.
   - Keep Workspace an optional, non-product resource handle for local resolution and migration—not a feature line the product markets or deepens.
   - Make execution observable and controllable when needed without forcing users to understand Session, Turn, PID, or CLI concepts.
 - Non-goals:
@@ -30,12 +31,14 @@ This document is the canonical product and interaction contract for cocli. When 
   - Requiring a project, repository, directory, or worktree before useful work can begin.
   - **Treating Git repositories, worktrees, or other Workspace providers as product surfaces** the product maintains, prioritizes, or teaches as primary workflows. Git and similar providers may exist only as thin adapters for local path resolution, Runtime cwd, and portable rebinding—not as navigation, onboarding, or milestone depth.
   - **Defining a Channel by Tasks or by a formal purpose/goal.** A Channel is a durable collaboration room (conversation + membership + shared context), not a project shell, task board container, or purpose object.
+  - Becoming a Skill or MCP package manager, marketplace, Gateway, or Registry. Governance exists so Agents can keep a working environment across Runtimes; it is not a product line.
+  - Reimplementing a CLI's agent loop, tool runtime, or a single shared cloud computer for every Agent. Each Agent keeps its own Runtime adapter. Shared work happens in Channels, not by merging processes onto one VM.
   - Shipping Wiki as a core product surface. A future Wiki should be a plugin over stable extension contracts.
 - Success signals:
   - A new user can create a Channel or Agent and receive useful work without selecting a filesystem path, attaching a Workspace, or creating a Task.
   - Agent identity and memory survive runtime restart or model changes.
-  - One Agent can participate in multiple Channels and one Channel can contain multiple Agents.
-  - A user can complete normal work without seeing a Session identifier or CLI process state.
+  - One Agent can participate in multiple Channels and one Channel can contain multiple Agents, including Agents on different Runtimes.
+  - A user can complete normal work without seeing a Session identifier, CLI process state, Skill lock hash, or MCP profile document.
   - Channel empty states invite conversation or inviting Agents—not filling a purpose field or opening a task board first.
 
 ## Subject semantics
@@ -44,6 +47,8 @@ This document is the canonical product and interaction contract for cocli. When 
 
 A persistent worker identity. Runtime, model, Session, and CLI process are execution details beneath it. Users talk to an Agent directly; Agents may join many Channels.
 
+Each Agent has a **store**: private files and desired environment for that identity (instructions, Memory, Skills, MCP attachments). The store survives Runtime replacement. Changing an Agent from Grok to Claude keeps the identity, memberships, and conversation; the store may need to be rematerialized for the new Runtime.
+
 ### Channel
 
 A durable **collaboration context**: messages, participating Agents, and optional shared Memory.
@@ -51,6 +56,7 @@ A durable **collaboration context**: messages, participating Agents, and optiona
 - Primary jobs: talk together, keep history, manage membership, share context.
 - **Not** a project, epic, or purpose container. Optional description fields are labels for humans, not product-required “purpose” or goal objects that structure the Channel.
 - **Not** defined by Tasks. Tasks may appear as a secondary coordination tool when Agents (or users) need claim/dependency machinery; they do not define the Channel or own the primary surface.
+- The public surface for multi-Agent communication. Agents do not orchestrate each other through ad-hoc stdout, shared shells, or a second message bus.
 
 ### Task
 
@@ -69,11 +75,21 @@ An optional **resource handle**: how this installation resolves something local 
 - Useful for: portable backup rebinding, installation-local binding, optional Runtime working directory—not for onboarding or primary navigation.
 - Never a startup prerequisite.
 
-### Memory, Skills, Runtime
+### Runtime
+
+A thin adapter over a local CLI (Grok, Claude, Cursor, Codex, and others). Runtime is how an Agent acts, not what the Agent is.
+
+- Multi-CLI support is a capability, not a navigation object.
+- cocli does not reimplement that CLI's agent loop, tools, or session model.
+- Users may choose a Runtime when creating or editing an Agent. Daily work names the Agent, not the binary.
+
+### Memory, Skills, MCP, Connector
 
 - Memory and Skills are tools used by Agents (and shared Memory under a Channel when attached).
+- Skills and MCP servers live in an Agent's store (and optionally machine/workspace desired state beneath it). They are environment, not subjects.
+- A **Connector** is the Task-shell name for an MCP server or plugin the user authorizes (for example GitHub). The Customize shell may show the underlying server definition.
+- Skill/MCP governance (inventory, profiles, plan, apply, rollback) is the writer and diagnostic layer for stores. It remains subordinate to Agent/Channel subjects and must not appear as primary navigation in the default shell.
 - Runtime history and raw execution details are diagnostic surfaces.
-- Skill/MCP governance supports multi-Runtime desktop work; they remain subordinate to Agent/Channel subjects.
 
 ## Personas and jobs
 
@@ -91,29 +107,74 @@ An optional **resource handle**: how this installation resolves something local 
 - Primary navigation: Channels, Agents, global Search, Settings.
 - Core routes/screens:
   - **Channel (primary):** conversation stream, participating Agents, optional shared Memory, activity summary. Task lists and Workspace attachments—if exposed—are secondary disclosure, not default center tabs that imply “project mode.”
-  - **Agent (primary):** direct conversation, current execution summary, Channels membership, private Memory, Skills, runtime diagnostics when needed.
-  - **Settings:** Runtime availability and advanced execution configuration; backup remains a global durable-state action.
+  - **Agent (primary):** direct conversation, current execution summary, Channel memberships, private Memory, a short capability summary. Skills, MCP, Runtime, and store internals are progressive disclosure.
+  - **Settings:** product shell (Task vs Customize), Runtime availability, extension diagnostics, and a global durable-state backup action; restore remains an offline CLI recovery operation in alpha.
 - Content hierarchy:
   - Channel and Agent are first-class subjects.
   - Conversation and membership define the Channel experience.
   - Tasks are optional coordination under a subject, not the subject’s definition.
-  - Memory, Skills, and diagnostics are scoped beneath an Agent or Channel when relevant.
+  - Memory, Skills, Connectors, and diagnostics are scoped beneath an Agent or Channel when relevant.
   - Workspace is not primary navigation and must not appear as a required setup step.
   - Search is a global action, not a domain object.
-  - Runtime, Session, Turn, tool calls, and CLI output appear only in diagnostics or error recovery.
+  - Runtime, Session, Turn, tool calls, CLI output, plan hashes, and governance journals appear only in diagnostics or the Customize shell.
 
 Direct Agent conversation may use a system-managed private Channel underneath, but the UI and public interaction contract present it as a conversation with the Agent. This keeps one durable message substrate without leaking implementation detail.
+
+### Product shells
+
+One installation, one Store, two shells. Switching a shell changes chrome and default writers, not subjects or data.
+
+- **Task (default for new installations):** the user arranges conversation. Channels and Agents are the work surface. Extension and Runtime chrome stays out of the primary nav. An Agent may update its own store (install a Skill into that Agent, request a Connector) through governed apply. Machine- and Workspace-level writes stay blocked unless the user confirms. Empty Skill state on an Agent invites asking that Agent, not opening a governance table.
+- **Customize:** the user maintains environment. Profiles, catalog, plan/apply, doctor, scopes, and lockfiles are available. This is how a person pins which CLI an Agent uses and repairs drift.
+
+Installations that already have Skill or MCP governance rows may keep Customize until the user switches. The shell is installation-wide, not per-Agent. An Agent may still be marked so it cannot self-write its store.
+
+Task-shell “task” means the user’s work in conversation. It is not the Task board and does not redefine Channel.
+
+### Agent store
+
+Desired Skills and MCP attachments resolve `machine < workspace < agent`. Effective state for an Agent is that inheritance flattened. Product surfaces show the Agent’s list; writes in the Task shell target the Agent layer.
+
+Stores the product names:
+
+- **Self** — this Agent’s private store (read/write for that Agent under policy).
+- **User / machine** — installation defaults; Task shell does not silently write here.
+- **Channel / shared Memory** — shared context for members of a Channel, not a Skill root.
+- **Peer** — another Agent’s store mounted read-only unless the user explicitly grants write.
+
+Agents use ordinary store paths and Bridge tools. They do not gain a second filesystem API. Governed apply remains the only writer into Runtime Skill roots and MCP configuration.
+
+### Multi-Agent communication
+
+Bridge is the public contract for Agents talking to cocli and to each other. Channels are the rooms. There is no parallel bus.
+
+Core operations already in the Bridge manifest, and the product meaning:
+
+- Hear and speak: `message.check`, `message.digest`, `message.send`, `message.history`, `message.search`.
+- Form a crew: `agent.create`, `agent.list`, `channel.create`, `channel.list`, `channel.join_agent`.
+- Optional coordination: `task.*` for claim and dependency, never as Channel chrome.
+
+Product interactions built on that contract:
+
+1. Invite an Agent into a Channel (human or Agent-initiated, audited, idempotent).
+2. Several Agents on different Runtimes share one Channel timeline.
+3. Direct 1:1 with an Agent (hidden private Channel underneath).
+4. A coordinating Agent may create Agents and Channels and pull the human in when blocked. It is not a global scheduler.
+5. Peer store mount is opt-in and defaults to read-only.
+
+Agents must not orchestrate by writing into each other’s Runtime directories or by scraping CLI logs. Membership and messages are the coordination surface.
 
 ## Design principles
 
 - Subjects before tools: navigate by Channel and Agent; reveal Tasks, Memory, Skills, Workspace, and diagnostics only as needed.
+- Rooms and workers before equipment: people arrange who talks to whom; Agents keep their own stores; CLIs and extensions stay under the Agent.
 - Conversation before coordination: Channel defaults to talking and membership; Task machinery is progressive disclosure.
 - Persistent identity over process: an Agent exists when its runtime is idle, stopped, restarted, or replaced.
 - Progressive disclosure: show outcome and work state first; expose execution internals only for diagnosis and control.
 - Domain neutrality: core copy and flows must remain valid outside software development.
 - Explicit scope: private Agent context, shared Channel context, and any attached resource handles must never blur together.
-- Adapters stay thin: do not grow Git, worktree, or provider-specific product UX under the cocli brand.
-- Tradeoffs: reuse the Channel message model for direct Agent conversations; accept a system-managed private Channel to avoid parallel conversation semantics. Accept Task rows scoped under Channels in storage without making Tasks the product definition of a Channel.
+- Adapters stay thin: do not grow Git, worktree, provider-specific, or CLI-specific product UX under the cocli brand. Do not grow a Skill/MCP console into primary navigation in the Task shell.
+- Tradeoffs: reuse the Channel message model for direct Agent conversations; accept a system-managed private Channel to avoid parallel conversation semantics. Accept Task rows scoped under Channels in storage without making Tasks the product definition of a Channel. Accept existing Skill and MCP tables as the store writer without merging them into one schema.
 
 ## Visual language
 
@@ -126,15 +187,14 @@ Direct Agent conversation may use a system-managed private Channel underneath, b
 
 ## Components
 
-- Existing components to reuse: local select controls, Channel message stream, optional task workspace (secondary), memory workspace, skills workspace, history inspector, global search dialog.
+- Existing components to reuse: local select controls, Channel message stream, optional task workspace (secondary), memory workspace, skills/MCP workspaces as Customize diagnostics, history inspector, global search dialog.
 - New/changed components:
   - Subject switcher for Channels and Agents.
-  - Agent detail shell with direct conversation and scoped utility views.
-  - Channel participant/membership management.
+  - Agent detail shell with direct conversation, memberships, and a short capability summary.
+  - Channel participant/membership management, including inviting Agents from other Runtimes.
   - Agent state summary separating lifecycle from execution state.
-  - Settings surface for Runtime configuration plus a global durable-state
-    backup action; restore remains an offline CLI recovery operation in alpha.
-  - Avoid promoting Workspace/Git browsers or Task boards as default Channel chrome.
+  - Settings surface for product shell, Runtime configuration, extension diagnostics, plus a global durable-state backup action; restore remains an offline CLI recovery operation in alpha.
+  - Avoid promoting Workspace/Git browsers, Task boards, or Skill/MCP governance as default Channel or Agent chrome.
 - Variants and states: active, paused, archived lifecycle; idle, queued, working, waiting, blocked, failed, and offline execution states.
 - Token/component ownership: local shell tokens stay in `web/src/local/local.css`; do not add a parallel design-system layer.
 
@@ -155,7 +215,7 @@ Direct Agent conversation may use a system-managed private Channel underneath, b
 ## Interaction states
 
 - Loading: keep the current subject visible and show scoped progress; avoid replacing the entire application shell.
-- Empty: offer the next meaningful action: create a Channel, create an Agent, invite an Agent, or send a first message. Do not require a purpose field, Task, or Workspace attachment.
+- Empty: offer the next meaningful action: create a Channel, create an Agent, invite an Agent, or send a first message. Do not require a purpose field, Task, Workspace attachment, or Skill/MCP setup.
 - Error: name the affected subject, preserve durable state, and offer retry or diagnostics.
 - Success: update the relevant subject in place; avoid transient success screens.
 - Disabled: explain missing capability or lifecycle state in adjacent copy or tooltip.
@@ -165,27 +225,29 @@ Direct Agent conversation may use a system-managed private Channel underneath, b
 
 - Tone: direct, calm, specific, and domain-neutral.
 - Terminology:
-  - Use Agent, Channel, Task, Memory, Skill, Workspace, and Runtime consistently when the concept appears.
+  - Use Agent, Channel, Task, Memory, Skill, Connector, Workspace, and Runtime consistently when the concept appears.
   - Prefer “conversation”, “members”, and “shared context” when describing a Channel.
   - Say “working”, “waiting”, “paused”, or “needs attention” in normal UI.
-  - Reserve Session, Turn, process, token, stdout, and stderr for diagnostics.
+  - In the Task shell, say “capabilities” or “connectors” before “MCP server” or “profile”.
+  - Reserve Session, Turn, process, token, stdout, stderr, plan hash, and nonce for diagnostics or Customize.
 - Microcopy rules:
   - Describe the user's consequence, not the internal API action.
   - Never call a Channel a project, epic, or purpose container.
   - Never assume a Task changes code or that work requires a repository.
   - Do not market Git, worktrees, or Workspace providers as the product.
+  - Do not market Skill or MCP governance as the product.
 
 ## Implementation constraints
 
 - Framework/styling system: React 19, TypeScript, Vite, existing local CSS tokens and components.
 - Design-token constraints: extend semantic variables; do not hard-code theme-specific colors in components.
 - Performance constraints: fetch independent subject data in parallel, avoid duplicate global listeners, derive view state during render, and keep heavy diagnostics off the default path.
-- Compatibility constraints: migrate existing single-Channel Agents into memberships; preserve durable messages, tasks, memory, skills, and runtime history. Existing Task-under-Channel and Workspace provider schemas may remain for durability and Bridge; product surfaces must stop treating them as Channel/product definition.
+- Compatibility constraints: migrate existing single-Channel Agents into memberships; preserve durable messages, tasks, memory, skills, and runtime history. Existing Task-under-Channel and Workspace provider schemas may remain for durability and Bridge; product surfaces must stop treating them as Channel/product definition. Skill and MCP governance tables stay domain-specific; do not merge them. Existing Skills/MCP workspaces become Customize diagnostics, not Task-shell primary nav.
 - Test/screenshot expectations: component tests for both subject entry points, membership changes, direct Agent conversation, Channel empty states without Tasks, hidden diagnostics, and empty/error states; Rust integration tests for the same HTTP contracts.
 
 ## Open questions
 
 - [x] ~~Define the first stable Workspace provider contract after managed, directory, Git, and external metadata prove the common fields.~~ **Closed (2026-07-20):** no product-level provider contract roadmap. Providers stay thin adapters; do not invest in Git/Workspace product depth. Portable binding fields remain an implementation concern for backup/rebind only.
 - [ ] Define plugin packaging and permission contracts before reintroducing Wiki or other optional knowledge products.
-- [ ] Decide whether Agent execution profiles are editable snapshots or separately reusable named resources after the identity/membership migration lands.
+- [x] ~~Decide whether Agent execution profiles are editable snapshots or separately reusable named resources after the identity/membership migration lands.~~ **Closed (2026-09-05):** Skill and MCP profiles remain separately reusable named desired-state documents, bound at machine/workspace/Agent. The Agent page shows the flattened effective store, not a third profile type. Task-shell writes go to the Agent binding. Named “capability sets” may reuse those profiles later; they are not required to ship the Task shell.
 - [x] ~~How far to demote Task UI in the local client (hidden by default vs secondary tab) without breaking Agent Bridge coordination flows.~~ **Closed (2026-08-30):** hidden as a Channel peer tab; available as optional coordination disclosure; Bridge Task APIs unchanged.

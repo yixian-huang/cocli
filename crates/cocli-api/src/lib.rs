@@ -18,8 +18,8 @@ use cocli_store::{
     Agent, AgentActivity, AgentLifecycleStatus, AgentOperation, AgentSession, AgentSessionFinish,
     AgentStatus, AgentTurn, Channel, ChannelAgent, Delivery, DeliveryStats, LegacyWorkspace,
     MemoryDocument, MemoryDocumentEntry, MemoryMoveResult, MemoryNamespace, MemoryScope,
-    MemoryTopic, Message, MessageRole, NewAgentTurn, SkillLibraryFile, Store, StoreError,
-    SubjectType, SubjectWorkspace, Task, TaskStatus, Workspace, WorkspaceBinding,
+    MemoryTopic, Message, MessageRole, NewAgentTurn, ProductMode, SkillLibraryFile, Store,
+    StoreError, SubjectType, SubjectWorkspace, Task, TaskStatus, Workspace, WorkspaceBinding,
     WorkspaceProviderKey,
 };
 use serde::{Deserialize, Serialize};
@@ -1600,6 +1600,7 @@ fn router_with_delivery_config_and_live_events(
         .route("/api/search", get(global_search))
         .route("/api/deliveries/stats", get(delivery_stats))
         .route("/api/runtimes", get(list_runtimes))
+        .route("/api/product", get(get_product).put(put_product))
         .route("/api/channels", get(list_channels).post(create_channel))
         .route("/api/channels/:channel_id", delete(delete_channel))
         .route(
@@ -1967,6 +1968,33 @@ async fn health() -> Json<HealthResponse> {
 
 async fn list_runtimes(State(state): State<AppState>) -> Json<Vec<RuntimeInfo>> {
     Json(state.runtime.list().await)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+struct ProductSettings {
+    product_mode: ProductMode,
+}
+
+#[derive(Deserialize)]
+struct UpdateProductRequest {
+    product_mode: String,
+}
+
+async fn get_product(State(state): State<AppState>) -> Result<Json<ProductSettings>, ApiError> {
+    Ok(Json(ProductSettings {
+        product_mode: state.store.product_mode().await?,
+    }))
+}
+
+async fn put_product(
+    State(state): State<AppState>,
+    Json(request): Json<UpdateProductRequest>,
+) -> Result<Json<ProductSettings>, ApiError> {
+    let mode = ProductMode::parse(request.product_mode.trim())
+        .map_err(|_| ApiError::bad_request("product_mode must be task or customize"))?;
+    Ok(Json(ProductSettings {
+        product_mode: state.store.set_product_mode(mode).await?,
+    }))
 }
 
 async fn runtime_metrics(State(state): State<AppState>) -> Json<RuntimeMetricsSnapshot> {

@@ -243,7 +243,7 @@ async fn portable_schema_upgrade_restores_schema12_subjects_through_governance_m
     let pool = connect(path).await;
     let post_version = max_schema_version(&pool).await;
     eprintln!("schema12 fixture MAX(version) after Store::open = {post_version}");
-    assert_eq!(post_version, 19);
+    assert_eq!(post_version, 20);
     assert_eq!(post_version, CURRENT_SCHEMA_VERSION);
 
     let survived_memory_id: Uuid = query_scalar("SELECT id FROM memory_documents WHERE id = ?")

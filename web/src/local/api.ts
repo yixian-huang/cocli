@@ -84,6 +84,11 @@ export interface Channel {
 
 export type AgentStatus = 'running' | 'stopped'
 export type AgentLifecycleStatus = 'active' | 'paused' | 'archived'
+export type ProductMode = 'task' | 'customize'
+
+export interface ProductSettings {
+  product_mode: ProductMode
+}
 
 export interface Agent {
   id: string
@@ -1642,6 +1647,12 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 export const localApi = {
   globalSearch: (query: string) =>
     request<{ results: GlobalSearchResult[] }>(`/api/search?q=${encodeURIComponent(query)}`),
+  getProduct: () => request<ProductSettings>('/api/product'),
+  setProductMode: (product_mode: ProductMode) =>
+    request<ProductSettings>('/api/product', {
+      method: 'PUT',
+      body: JSON.stringify({ product_mode }),
+    }),
   listRuntimes: () => request<RuntimeInfo[]>('/api/runtimes'),
   listChannels: () => request<Channel[]>('/api/channels'),
   createChannel: (input: { name: string; description?: string; goal?: string }) =>
