@@ -152,7 +152,7 @@ function resolveInitialTheme(): LocalTheme {
   } catch {
     // Storage can be unavailable in privacy-restricted environments.
   }
-  return window.matchMedia?.('(prefers-color-scheme: light)').matches ? 'light' : 'dark'
+  return 'light'
 }
 
 export function LocalApp() {
@@ -1423,7 +1423,6 @@ export function LocalApp() {
             )}
             {!activeChannel && (
               <div className="empty-state">
-                <span>01</span>
                 <h2>{t('createChannel')}</h2>
                 <p>{t('createChannelDescription')}</p>
               </div>
@@ -1431,7 +1430,6 @@ export function LocalApp() {
             {activeChannel && messagesLoading && <p className="stream-note">{t('loadingMessages')}</p>}
             {activeChannel && !messagesLoading && messages.length === 0 && (
               <div className="empty-state">
-                <span>02</span>
                 <h2>{t('startConversation')}</h2>
                 <p>{t('startConversationDescription')}</p>
                 {channelAgents.length === 0 && (
@@ -1864,13 +1862,11 @@ export function LocalApp() {
           <div className="message-stream" aria-live="polite">
             {!activeAgent && (
               <div className="empty-state">
-                <span>@</span>
                 <h2>{t('agentSelect')}</h2>
               </div>
             )}
             {activeAgent && agentMessages.length === 0 && Object.keys(agentLiveTurns).length === 0 && (
               <div className="empty-state">
-                <span>@</span>
                 <h2>{t('agentNoMessages')}</h2>
               </div>
             )}
@@ -2097,7 +2093,6 @@ export function LocalApp() {
         ) : (
         <section className="agent-subject-detail" aria-label={t('agentOverview')}>
           <div className="empty-state">
-            <span>@</span>
             <h1>{t('agentSelect')}</h1>
           </div>
         </section>

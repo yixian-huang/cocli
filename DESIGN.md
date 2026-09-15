@@ -1,9 +1,69 @@
+---
+name: cocli
+description: Local-first persistent Agents and Channels as a three-pane chat desk
+colors:
+  indigo: "#5e6ad2"
+  indigo-hover: "#4f5bc4"
+  indigo-ink: "#ffffff"
+  indigo-soft: "#eef0fb"
+  paper: "#f6f7f9"
+  rail: "#eef0f4"
+  panel: "#ffffff"
+  ink: "#111318"
+  muted: "#5c6370"
+  hairline: "#e2e5eb"
+  night-canvas: "#0e0f12"
+  night-panel: "#13141a"
+  night-ink: "#f4f5f7"
+  night-accent: "#8b93e8"
+typography:
+  body:
+    fontFamily: "ui-sans-serif, system-ui, Segoe UI, Helvetica Neue, sans-serif"
+    fontSize: "14px"
+    fontWeight: 400
+    lineHeight: 1.5
+    letterSpacing: "normal"
+  title:
+    fontFamily: "ui-sans-serif, system-ui, Segoe UI, Helvetica Neue, sans-serif"
+    fontSize: "16px"
+    fontWeight: 600
+    lineHeight: 1.3
+    letterSpacing: "-0.02em"
+  label:
+    fontFamily: "ui-sans-serif, system-ui, Segoe UI, Helvetica Neue, sans-serif"
+    fontSize: "12px"
+    fontWeight: 500
+    lineHeight: 1.3
+    letterSpacing: "normal"
+rounded:
+  sm: "6px"
+  md: "8px"
+  full: "999px"
+spacing:
+  sm: "8px"
+  md: "16px"
+  lg: "24px"
+components:
+  button-primary:
+    backgroundColor: "{colors.indigo}"
+    textColor: "{colors.indigo-ink}"
+    rounded: "{rounded.sm}"
+    padding: "8px 14px"
+    height: "36px"
+  button-primary-hover:
+    backgroundColor: "{colors.indigo-hover}"
+  list-row-active:
+    backgroundColor: "{colors.indigo-soft}"
+    textColor: "{colors.ink}"
+    rounded: "{rounded.sm}"
+---
+
 # Design
 
 ## Source of truth
 
 - Status: Active
-- Last refreshed: 2026-09-05
+- Last refreshed: 2026-09-09
 - Primary product surfaces: local web client, local HTTP/Bridge API, persistent Agent runtime
 - Evidence reviewed: `web/src/local/LocalApp.tsx`, `web/src/local/api.ts`, `web/src/local/local.css`, `crates/cocli-store/src/lib.rs`, `crates/cocli-api/src/lib.rs`, `crates/cocli-agent/src/prompt.rs`, `crates/cocli-server/src/runtime.rs`, `crates/cocli-bridge-config/actions.manifest.json`, Skill/MCP governance docs, Grok Bot 0.18 host/store/room contracts (study only)
 
@@ -178,12 +238,14 @@ Agents must not orchestrate by writing into each other’s Runtime directories o
 
 ## Visual language
 
-- Color: extend the existing dark/light semantic tokens in `web/src/local/local.css`; orange remains the primary action accent.
-- Typography: human-readable system sans for content; monospace only for compact operational signals and diagnostics.
-- Spacing/layout rhythm: retain the existing 4px-based token scale and dense desktop workspace rhythm.
-- Shape/radius/elevation: restrained panels and small radii; elevation only for overlays, menus, and modal inspection.
-- Motion: 150–220ms transitions; no decorative motion that competes with live execution updates.
-- Imagery/iconography: existing cocli brand assets and Lucide icons; icons supplement labels rather than replace them.
+Category canon (user chose Play it straight). Sit beside Linear, Slack, and iMessage at their craft level — not as skins.
+
+- Color: restrained. Cool daylight paper (`#f6f7f9`) and white panels; one indigo accent (`#5e6ad2`) for primary actions, current selection, and receiving state. Dark is the same desk at night. Orange, terracotta, neon, and Slack aubergine are retired.
+- Typography: system UI sans for chrome and conversation. Monospace only for sequence numbers and diagnostics. No display serif, no tracked uppercase as a system.
+- Spacing/layout: 4px scale, Linear tightness. Three-pane operate layout: subject rail, conversation, composer pinned to the live edge.
+- Shape/radius/elevation: 6–8px controls; elevation only on popovers and dialogs, with offset + blur. No decorative grid, glass, or colored side-bars on rows.
+- Motion: 150–220ms ease-out for state only.
+- Imagery/iconography: Lucide icons supplement labels. Brand mark is a quiet square, not a costume.
 
 ## Components
 

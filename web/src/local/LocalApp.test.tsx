@@ -2197,6 +2197,10 @@ describe('LocalApp', () => {
 
     expect(await screen.findByRole('heading', { name: '# product-loop' })).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: /^Members$/ }))
+    expect(document.documentElement.dataset.localTheme).toBe('light')
+    expect(localStorage.getItem('cocli-local-theme')).toBe('light')
+    fireEvent.click(screen.getByRole('button', { name: /Appearance: Light/ }))
+    expect(document.documentElement.dataset.localTheme).toBe('dark')
     fireEvent.click(screen.getByRole('button', { name: /Appearance: Dark/ }))
     expect(document.documentElement.dataset.localTheme).toBe('light')
     expect(localStorage.getItem('cocli-local-theme')).toBe('light')
