@@ -103,6 +103,18 @@ function agentReceivesMessages(agent: Agent): boolean {
   return agent.status === 'running' && agent.lifecycle_status === 'active'
 }
 
+/** Delivery row carried by a `delivery_deferred` live event. */
+function deferredDelivery(event: LiveEvent): PendingDelivery | null {
+  const delivery = event.payload.delivery as PendingDelivery | undefined
+  return delivery && typeof delivery.id === 'string' ? delivery : null
+}
+
+function upsertDelivery(current: PendingDelivery[], next: PendingDelivery): PendingDelivery[] {
+  return current.some((delivery) => delivery.id === next.id)
+    ? current.map((delivery) => (delivery.id === next.id ? next : delivery))
+    : [...current, next]
+}
+
 function applyLiveEvent(
   event: LiveEvent,
   previous: LiveTurn | undefined,
@@ -414,6 +426,11 @@ export function LocalApp() {
     void refreshMessages(true)
     setLiveTurns({})
     setChannelPendingDeliveries([])
+    void localApi.listChannelDeliveries(activeChannelId).then((rows) => {
+      if (!cancelled) setChannelPendingDeliveries(rows)
+    }).catch(() => {
+      // Delivery state is supporting context; the conversation stays usable.
+    })
     const unsubscribe = localApi.subscribeToEvents(
       (event: LiveEvent) => {
         if (event.channelId !== activeChannelId) return
@@ -439,9 +456,14 @@ export function LocalApp() {
           void refreshMessages(false)
           return
         }
+        if (event.kind === 'delivery_deferred') {
+          const delivery = deferredDelivery(event)
+          if (delivery) setChannelPendingDeliveries((current) => upsertDelivery(current, delivery))
+          return
+        }
         if (event.kind === 'turn_started' && event.agentId) {
           setChannelPendingDeliveries((current) => current.map((delivery) => (
-            delivery.agent_id === event.agentId
+            delivery.agent_id === event.agentId && delivery.state !== 'exhausted'
               ? { ...delivery, state: 'in_flight' as DeliveryState }
               : delivery
           )))
@@ -514,6 +536,11 @@ export function LocalApp() {
     let cancelled = false
     setAgentLiveTurns({})
     const agentId = activeAgentId
+    void localApi.listAgentDeliveries(agentId).then((rows) => {
+      if (!cancelled) setAgentPendingDeliveries(rows)
+    }).catch(() => {
+      // Delivery state is supporting context; the conversation stays usable.
+    })
     const refreshAgentMessages = async () => {
       try {
         const nextMessages = await localApi.listAgentMessages(agentId)
@@ -542,11 +569,17 @@ export function LocalApp() {
         void refreshAgentMessages()
         return
       }
+      if (event.kind === 'delivery_deferred') {
+        const delivery = deferredDelivery(event)
+        if (delivery) setAgentPendingDeliveries((current) => upsertDelivery(current, delivery))
+        return
+      }
       if (event.kind === 'turn_started') {
-        setAgentPendingDeliveries((current) => current.map((delivery) => ({
-          ...delivery,
-          state: 'in_flight' as DeliveryState,
-        })))
+        setAgentPendingDeliveries((current) => current.map((delivery) => (
+          delivery.state === 'exhausted'
+            ? delivery
+            : { ...delivery, state: 'in_flight' as DeliveryState }
+        )))
       }
       if (event.kind === 'turn_finished') {
         const existingTimer = agentLiveTurnCleanupRef.current[agentId]
@@ -825,6 +858,21 @@ export function LocalApp() {
     }
   }
 
+  async function retryPendingDelivery(delivery: PendingDelivery) {
+    setPending(`retry-${delivery.id}`)
+    setError(null)
+    try {
+      const retried = await localApi.retryDelivery(delivery.id)
+      const next = { ...retried, agent_id: retried.agent_id ?? delivery.agent_id }
+      setChannelPendingDeliveries((current) => current.map((row) => (row.id === next.id ? next : row)))
+      setAgentPendingDeliveries((current) => current.map((row) => (row.id === next.id ? next : row)))
+    } catch (nextError) {
+      setError(errorMessage(nextError))
+    } finally {
+      setPending(null)
+    }
+  }
+
   function deliveryStateLabel(state: DeliveryState): string {
     if (state === 'in_flight') return t('deliveryInFlight')
     if (state === 'exhausted') return t('deliveryExhausted')
@@ -861,6 +909,16 @@ export function LocalApp() {
               </p>
               {delivery.last_error && (
                 <small className="delivery-error">{delivery.last_error}</small>
+              )}
+              {delivery.state === 'exhausted' && (
+                <button
+                  type="button"
+                  className="delivery-retry"
+                  disabled={pending === `retry-${delivery.id}`}
+                  onClick={() => void retryPendingDelivery(delivery)}
+                >
+                  {t('deliveryRetry')}
+                </button>
               )}
             </article>
           )

@@ -2045,6 +2045,114 @@ describe('LocalApp', () => {
     })
   })
 
+  it('turns a live deferral into a delivery the user can retry', async () => {
+    class FakeEventSource {
+      static instance: FakeEventSource | null = null
+      onopen: (() => void) | null = null
+      onerror: (() => void) | null = null
+      onmessage: ((event: MessageEvent<string>) => void) | null = null
+      readonly url: string
+
+      constructor(url: string) {
+        this.url = url
+        FakeEventSource.instance = this
+      }
+
+      close() {}
+    }
+    vi.stubGlobal('EventSource', FakeEventSource)
+    const baseFetch = vi.mocked(fetch)
+    const retries: string[] = []
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input)
+      const retryMatch = path.match(/^\/api\/deliveries\/([^/]+)\/retry$/)
+      if (retryMatch && init?.method === 'POST') {
+        retries.push(retryMatch[1])
+        return jsonResponse({
+          id: retryMatch[1],
+          agent_id: 'agent-1',
+          channel_id: channel.id,
+          message_id: 'message-async-1',
+          seq: 1,
+          state: 'pending',
+          attempts: 0,
+          last_error: null,
+        }, 202)
+      }
+      return baseFetch(input, init)
+    }))
+    render(<LocalApp />)
+
+    expect(await screen.findByRole('heading', { name: '# product-loop' })).toBeInTheDocument()
+    await addRunningAgent()
+    fireEvent.click(screen.getByRole('button', { name: /^Conversation$/ }))
+    fireEvent.change(screen.getByLabelText('Message in #product-loop'), {
+      target: { value: 'Please handle async delivery' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+    expect(await screen.findByText('Queued')).toBeInTheDocument()
+
+    FakeEventSource.instance?.onopen?.()
+    FakeEventSource.instance?.onmessage?.(new MessageEvent('message', {
+      data: JSON.stringify({
+        kind: 'delivery_deferred',
+        channelId: channel.id,
+        agentId: 'agent-1',
+        messageId: 'message-async-1',
+        payload: {
+          delivery: {
+            id: 'delivery-async-1',
+            agent_id: 'agent-1',
+            channel_id: channel.id,
+            message_id: 'message-async-1',
+            seq: 1,
+            state: 'exhausted',
+            attempts: 1,
+            last_error: 'runtime accepted this message and then failed; not retried automatically: crashed',
+          },
+        },
+        occurredAt: '2026-07-16T09:03:00Z',
+      }),
+    }))
+
+    const card = (await screen.findByText(
+      'Not delivered. Retry when ready, or check Runtime diagnostics.',
+    )).closest('article') as HTMLElement
+    expect(within(card).getByText('Needs attention')).toBeInTheDocument()
+    expect(within(card).getByText(/not retried automatically/)).toBeInTheDocument()
+
+    fireEvent.click(within(card).getByRole('button', { name: 'Retry' }))
+
+    expect(await within(card).findByText('Queued')).toBeInTheDocument()
+    expect(within(card).queryByRole('button', { name: 'Retry' })).not.toBeInTheDocument()
+    expect(retries).toEqual(['delivery-async-1'])
+  })
+
+  it('shows deliveries that still need attention when the channel opens', async () => {
+    const baseFetch = vi.mocked(fetch)
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input)
+      if (path === `/api/channels/${channel.id}/deliveries` && !init?.method) {
+        return jsonResponse([{
+          id: 'delivery-stuck-1',
+          agent_id: 'agent-1',
+          channel_id: channel.id,
+          message_id: 'message-stuck-1',
+          seq: 1,
+          state: 'exhausted',
+          attempts: 1,
+          last_error: 'cocli restarted while the runtime was working on this message; not retried automatically',
+        }])
+      }
+      return baseFetch(input, init)
+    }))
+
+    render(<LocalApp />)
+
+    expect(await screen.findByText(/cocli restarted while the runtime/)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument()
+  })
+
   it('renders live runtime events from the execution stream', async () => {
     class FakeEventSource {
       static instance: FakeEventSource | null = null

@@ -1670,6 +1670,20 @@ textarea::placeholder {
   font-size: 0.9rem;
 }
 
+.pending-delivery-card .delivery-retry {
+  margin-top: var(--space-2);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-xs);
+  padding: 4px 10px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12px;
+}
+
+.pending-delivery-card .delivery-retry:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+
 .pending-delivery-card .delivery-error {
   display: block;
   margin-top: var(--space-1);

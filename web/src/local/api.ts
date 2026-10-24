@@ -1682,6 +1682,13 @@ export const localApi = {
       method: 'POST',
       body: JSON.stringify({ content }),
     }),
+  listAgentDeliveries: (agentId: string) =>
+    request<PendingDelivery[]>(`/api/agents/${agentId}/deliveries`),
+  listChannelDeliveries: (channelId: string) =>
+    request<PendingDelivery[]>(`/api/channels/${channelId}/deliveries`),
+  /** Requeues an exhausted delivery with a fresh retry budget. */
+  retryDelivery: (deliveryId: string) =>
+    request<PendingDelivery>(`/api/deliveries/${deliveryId}/retry`, { method: 'POST' }),
   listAgentOperations: (agentId: string) =>
     request<AgentOperation[]>(`/api/agents/${agentId}/operations`),
   getAgentWorkingState: (agentId: string) =>
