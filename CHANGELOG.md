@@ -55,6 +55,12 @@ prebuilt GitHub Release archives.
 
 ### Fixed
 
+- Agent turns are no longer cut off after a fixed 120s and re-run up to ten
+  times. A turn times out after 15 minutes without Runtime activity or two
+  hours in total (`--turn-idle-timeout-secs`, `--turn-max-secs`). Once the
+  Runtime has accepted a message, a failure or a cocli restart mid-turn is not
+  retried automatically; the conversation shows it as needing attention with a
+  Retry action.
 - First-install rollback in `scripts/install.sh` / `scripts/install.ps1`: if
   the second binary fails, remove the newly installed first binary instead of
   leaving a lone `cocli`. Upgrade restore from `*.prev` is unchanged.

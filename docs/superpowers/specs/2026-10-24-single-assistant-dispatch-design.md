@@ -21,7 +21,7 @@ Channel 在界面上后置，数据模型不变：直聊底下仍是系统管理
 
 | 问题 | 证据 |
 |---|---|
-| 每一轮最多 3 分钟；超时就停掉 Runtime 并重投，最多 10 次，长活会从头再跑、副作用重复 | `DeliveryConfig::default()` 的 `attempt_timeout`（`crates/cocli-api/src/lib.rs:1235`）、`process`（`lib.rs:1373`）；生产路由用的就是默认值（`lib.rs:1465`） |
+| 每一轮实际最多 2 分钟（Runtime `turn_timeout` 120 秒，投递层另有 3 分钟）；超时就停掉 Runtime 并重投，最多 10 次，长活会从头再跑、副作用重复 | `LocalRuntimeConfig::new`（`crates/cocli-server/src/runtime.rs`，生产启动直接用它，`bin/cocli/src/main.rs:104`）；`DeliveryConfig::default()` 的 `attempt_timeout`（`crates/cocli-api/src/lib.rs:1235`）、`process`（`lib.rs:1373`） |
 | Agent 发的消息和回复都不排投递，不会唤醒任何 Agent | `bridge_send_message` 走 `append_message`（`lib.rs:3042`）；`complete_delivery` 不扇出（`crates/cocli-store/src/lib.rs:3343`） |
 | Runtime cwd 固定为 Agent 私有目录，Agent 没有工作目录字段 | `crates/cocli-agent/src/actor.rs:93`；`Agent` 结构（`crates/cocli-store/src/lib.rs:470`） |
 | driver 往 cwd 写文件，指向仓库会覆盖同名文件 | Codex 写 `AGENTS.md`（`crates/cocli-driver-codex/src/spawn.rs:40`）；Claude 写 `.claude/settings.local.json`、`.mcp-config.json`（`crates/cocli-driver-claude/src/driver.rs:87`、`spawn.rs:127`）；Grok 写 `AGENTS.md`（`crates/cocli-driver-grok/src/spawn.rs:89`）；Cursor 写 `.cursor/`；记忆镜像也物化在私有目录（`crates/cocli-server/src/runtime.rs:757`） |
@@ -30,7 +30,15 @@ Channel 在界面上后置，数据模型不变：直聊底下仍是系统管理
 
 ## 设计
 
-### 1. 一轮不再被 3 分钟掐断
+### 1. 一轮不再被 3 分钟掐断（已完成：`027f175`、`e475008`）
+
+实现：空闲超时默认 15 分钟、总上限默认 2 小时，启动参数 `--turn-idle-timeout-secs` /
+`--turn-max-secs`（总上限最多 6 小时，即投递层的外层兜底）。Runtime 通过
+`RuntimeService::reply_tracked` 报告「已收下」，投递行记 `accepted_at`（schema 21）；收下后
+失败或 cocli 重启都标为 exhausted。新接口 `POST /api/deliveries/:id/retry`、
+`GET /api/channels/:id/deliveries`、`GET /api/agents/:id/deliveries`，失败时推
+`delivery_deferred` 事件；直聊和 Channel 里显示「需要关注」和重试按钮。
+
 
 - 固定墙钟超时改为**空闲超时**（Runtime 连续 N 分钟没有任何事件）加**总上限**，两者可配。
 - 只有消息交给 Runtime **之前**的失败才自动重试（会话没起来、spawn 失败）。交给 Runtime
@@ -105,5 +113,4 @@ skill 回写 todo（`wrap-up.mjs` 标完成或写新未决），内核不碰 kb�
 
 ## 实现时再定
 
-- 空闲超时和总上限的默认值。
 - worker 是否允许用户在界面里直接查看或对话（默认不可见，只通过卡片展开）。
