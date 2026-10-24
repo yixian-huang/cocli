@@ -22,6 +22,8 @@ Success: a new user can create a Channel or Agent and get useful work without pi
 
 The product is the durable room and the durable worker, not the CLI and not a task scheduler. An Agent is a persistent identity with its own store; Runtime, model, Session, and process sit underneath. A Channel is a collaboration room (conversation, membership, shared context), not a project, epic, purpose object, or task board. Workspace is an optional local resource handle, never a startup prerequisite or a marketed feature line.
 
+Since 2026-10-24 the default surface is one assistant Agent's direct conversation. The assistant dispatches work asynchronously to local CLI Runtimes, and results return to that conversation. Channels remain, behind it.
+
 ## Operating Context
 
 Local web client plus local HTTP/Bridge API and a persistent Agent runtime. One installation, one Store, two shells: Task (default; conversation is the work) and Customize (environment maintenance). Direct Agent conversation may use a system-managed private Channel underneath, but the UI presents it as talking to the Agent.
@@ -30,7 +32,7 @@ Real daily surface is `web/src/local/LocalApp.tsx` styled by `web/src/local/loca
 
 ## Capabilities and Constraints
 
-- Primary navigation: Channels, Agents, global Search, Settings.
+- Primary navigation: assistant conversation (default landing), Agents, Channels, global Search, Settings.
 - Channel: conversation, members, optional shared Memory; Tasks and Workspace attachments are secondary disclosure.
 - Agent: direct conversation, execution summary, memberships, private Memory, short capability summary; Skills, MCP, Runtime, and store internals are progressive disclosure.
 - Task is a coordination primitive for Agents, not the user's model of a Channel.
@@ -51,7 +53,7 @@ Real daily surface is `web/src/local/LocalApp.tsx` styled by `web/src/local/loca
 
 ## Evidence on Hand
 
-- Product and IA contract: `DESIGN.md` (last refreshed 2026-09-05). That file currently mixes product truth with a short incumbent visual-language section; product truth here wins for durable facts, visual replacement happens in a later design pass.
+- Product and IA contract: `DESIGN.md` (last refreshed 2026-10-24). That file currently mixes product truth with a short incumbent visual-language section; product truth here wins for durable facts, visual replacement happens in a later design pass.
 - Mounted UI: `web/src/local/LocalApp.tsx`, `web/src/local/local.css`.
 - Unused theme pack: `web/src/theme/` (to be deleted or demoted after the new world lands).
 - No fabricated customers, benchmarks, or testimonials. Future visual work must label synthetic demonstration data if it invents illustrative conversation content.

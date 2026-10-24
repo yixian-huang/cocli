@@ -1,7 +1,8 @@
 # 个人助理壳：对标 Dots / Grok Bot / Muse 的 cocli 改造路线（2026-10-24）
 
-> **状态：草案，待拍板。** 文末「待拍板」三项没定之前，不改 `DESIGN.md`。
-> 和 P0 试跑无关，P0 可以先做。
+> **状态：暂缓（2026-10-24）。** P0 已由 `2026-10-24-single-assistant-dispatch-design.md` 取代。
+> 「待拍板」第 3 条已定一半：默认界面是用户和助理的一条对话，Channel 后置（已写进 `DESIGN.md`）；
+> 常驻机器、手机入口仍待定。
 
 ## 目标
 
@@ -92,19 +93,10 @@ Codex / Grok，也不再自己开会话。
 
 ## 路线
 
-### P0 试跑（不改代码）
+### P0（已取代）
 
-起 cocli；建主助理（Claude Runtime）和两个项目 worker（Codex、Grok）。主助理说明里写路由表
-（哪类活给哪个工具、哪个项目给哪个 worker）；worker 说明里临时写「仓库在 X，开工先读它的
-`AGENTS.md`」。
-
-验收：
-1. 对主助理说一件某项目的活，它转给对应 worker；
-2. worker 的回复回到主助理；
-3. 主助理向用户转述结果；
-4. 重启 cocli 后身份、记忆、对话都在。
-
-同时记录 Claude / Codex driver 实跑的问题。
+见 `2026-10-24-single-assistant-dispatch-design.md`。原方案「不改代码试跑」跑不通：Agent 发的
+消息不会唤醒 worker，每一轮还有 3 分钟上限。P1 的工作目录和 driver 改造已并入新 spec 第 2 步。
 
 ### P1 手：能干开发活
 

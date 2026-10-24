@@ -63,7 +63,7 @@ components:
 ## Source of truth
 
 - Status: Active
-- Last refreshed: 2026-09-09
+- Last refreshed: 2026-10-24 (assistant conversation as default surface, asynchronous dispatch; see `docs/superpowers/specs/2026-10-24-single-assistant-dispatch-design.md`)
 - Primary product surfaces: local web client, local HTTP/Bridge API, persistent Agent runtime
 - Evidence reviewed: `web/src/local/LocalApp.tsx`, `web/src/local/api.ts`, `web/src/local/local.css`, `crates/cocli-store/src/lib.rs`, `crates/cocli-api/src/lib.rs`, `crates/cocli-agent/src/prompt.rs`, `crates/cocli-server/src/runtime.rs`, `crates/cocli-bridge-config/actions.manifest.json`, Skill/MCP governance docs, Grok Bot 0.18 host/store/room contracts (study only)
 
@@ -80,6 +80,7 @@ This document is the canonical product and interaction contract for cocli. When 
 - Goals:
   - Make persistent Agents and Channels the two natural starting points for any domain of work.
   - Let users give a requirement either to a Channel or directly to an Agent.
+  - Make one assistant Agent's direct conversation the default surface. The assistant dispatches work asynchronously to local CLI Runtimes, optionally in a chosen working directory, and results return to that same conversation.
   - Orchestrate several persistent Agents across local CLI Runtimes (Grok, Claude, Cursor, Codex, and others) without replacing those CLIs' own loops.
   - Let authorized Agents create durable Agents, Channels, and memberships, talk to each other through Channels, and optionally use Tasks as coordination primitives.
   - Preserve identity, memory, organization, conversation, and per-Agent environment independently of CLI processes and runtime sessions.
@@ -87,7 +88,7 @@ This document is the canonical product and interaction contract for cocli. When 
   - Make execution observable and controllable when needed without forcing users to understand Session, Turn, PID, or CLI concepts.
 - Non-goals:
   - Owning an Agent's reasoning, diff review, checkpoint policy, rollback policy, validation gate, or budget enforcement.
-  - Acting as a central intelligent task scheduler; Agents claim and organize work using durable coordination primitives when they need them.
+  - Acting as a central intelligent task scheduler; Agents claim and organize work using durable coordination primitives when they need them. Dispatch decides nothing on its own: which Runtime and directory get a piece of work is written in the assistant's instructions; the kernel only delivers the brief and returns the result.
   - Requiring a project, repository, directory, or worktree before useful work can begin.
   - **Treating Git repositories, worktrees, or other Workspace providers as product surfaces** the product maintains, prioritizes, or teaches as primary workflows. Git and similar providers may exist only as thin adapters for local path resolution, Runtime cwd, and portable rebinding—not as navigation, onboarding, or milestone depth.
   - **Defining a Channel by Tasks or by a formal purpose/goal.** A Channel is a durable collaboration room (conversation + membership + shared context), not a project shell, task board container, or purpose object.
@@ -100,6 +101,7 @@ This document is the canonical product and interaction contract for cocli. When 
   - One Agent can participate in multiple Channels and one Channel can contain multiple Agents, including Agents on different Runtimes.
   - A user can complete normal work without seeing a Session identifier, CLI process state, Skill lock hash, or MCP profile document.
   - Channel empty states invite conversation or inviting Agents—not filling a purpose field or opening a task board first.
+  - A user can ask the assistant for work in a local repository, keep talking while it runs, and see the result return to the same conversation, with no Runtime-written files left in the repository.
 
 ## Subject semantics
 
@@ -133,6 +135,7 @@ An optional **resource handle**: how this installation resolves something local 
 - Domain-neutral in principle; **not** a first-class product line.
 - Git / directory / managed / external providers are **adapters**, not product features to deepen. The product does not maintain Git workflows, worktree UX, or provider-specific milestones.
 - Useful for: portable backup rebinding, installation-local binding, optional Runtime working directory—not for onboarding or primary navigation.
+- An Agent (including a dispatch worker) may have an optional working directory used as its Runtime cwd. Runtime adapters must not write files into it; the Agent's private files stay in its own directory.
 - Never a startup prerequisite.
 
 ### Runtime
@@ -164,9 +167,10 @@ A thin adapter over a local CLI (Grok, Claude, Cursor, Codex, and others). Runti
 
 ## Information architecture
 
-- Primary navigation: Channels, Agents, global Search, Settings.
+- Primary navigation: the assistant conversation (default landing), Agents, Channels, global Search, Settings. Channels stay available but sit behind the assistant conversation.
 - Core routes/screens:
-  - **Channel (primary):** conversation stream, participating Agents, optional shared Memory, activity summary. Task lists and Workspace attachments—if exposed—are secondary disclosure, not default center tabs that imply “project mode.”
+  - **Assistant conversation (default):** the direct conversation with the Agent designated as the assistant in installation settings. Any Agent can be the assistant; there is no separate assistant Agent type. Dispatch cards show Runtime, directory, brief, state, and result, and expand into the worker's history. With no assistant designated, the landing view offers choosing an existing Agent or creating one.
+  - **Channel (secondary):** conversation stream, participating Agents, optional shared Memory, activity summary. Task lists and Workspace attachments—if exposed—are secondary disclosure, not default center tabs that imply “project mode.”
   - **Agent (primary):** direct conversation, current execution summary, Channel memberships, private Memory, a short capability summary. Skills, MCP, Runtime, and store internals are progressive disclosure.
   - **Settings:** product shell (Task vs Customize), Runtime availability, extension diagnostics, and a global durable-state backup action; restore remains an offline CLI recovery operation in alpha.
 - Content hierarchy:
@@ -221,6 +225,7 @@ Product interactions built on that contract:
 3. Direct 1:1 with an Agent (hidden private Channel underneath).
 4. A coordinating Agent may create Agents and Channels and pull the human in when blocked. It is not a global scheduler.
 5. Peer store mount is opt-in and defaults to read-only.
+6. Dispatch: the assistant hands a brief to a system-managed hidden worker (one per assistant, Runtime, and directory). The worker's result returns as a message in the assistant conversation and wakes the assistant. Workers cannot dispatch further. Dispatch records are cocli state—not Tasks and not an external backlog.
 
 Agents must not orchestrate by writing into each other’s Runtime directories or by scraping CLI logs. Membership and messages are the coordination surface.
 
@@ -277,7 +282,7 @@ Category canon (user chose Play it straight). Sit beside Linear, Slack, and iMes
 ## Interaction states
 
 - Loading: keep the current subject visible and show scoped progress; avoid replacing the entire application shell.
-- Empty: offer the next meaningful action: create a Channel, create an Agent, invite an Agent, or send a first message. Do not require a purpose field, Task, Workspace attachment, or Skill/MCP setup.
+- Empty: offer the next meaningful action: choose or create the assistant, create a Channel, create an Agent, invite an Agent, or send a first message. Do not require a purpose field, Task, Workspace attachment, or Skill/MCP setup.
 - Error: name the affected subject, preserve durable state, and offer retry or diagnostics.
 - Success: update the relevant subject in place; avoid transient success screens.
 - Disabled: explain missing capability or lifecycle state in adjacent copy or tooltip.
