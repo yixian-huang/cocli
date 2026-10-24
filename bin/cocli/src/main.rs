@@ -3,11 +3,15 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use cocli_api::{EchoRuntimeService, RuntimeService};
-use cocli_server::{LocalRuntimeConfig, LocalRuntimeService, Server, ServerConfig};
+use cocli_server::{
+    LocalRuntimeConfig, LocalRuntimeService, Server, ServerConfig, DEFAULT_TURN_IDLE_TIMEOUT,
+    DEFAULT_TURN_MAX_DURATION,
+};
 use uuid::Uuid;
 
 mod portable;
@@ -33,6 +37,25 @@ struct Args {
     /// Directory containing the built cocli web assets.
     #[arg(long, env = "COCLI_WEB_DIR")]
     web_dir: Option<PathBuf>,
+
+    /// Abort an Agent turn after this many seconds without any runtime activity.
+    #[arg(
+        long,
+        env = "COCLI_TURN_IDLE_TIMEOUT_SECS",
+        default_value_t = DEFAULT_TURN_IDLE_TIMEOUT.as_secs(),
+        value_parser = clap::value_parser!(u64).range(10..)
+    )]
+    turn_idle_timeout_secs: u64,
+
+    /// Hard ceiling in seconds for one Agent turn, however active it stays.
+    /// Capped at six hours, the delivery worker's outer safety net.
+    #[arg(
+        long,
+        env = "COCLI_TURN_MAX_SECS",
+        default_value_t = DEFAULT_TURN_MAX_DURATION.as_secs(),
+        value_parser = clap::value_parser!(u64).range(60..=6 * 60 * 60)
+    )]
+    turn_max_secs: u64,
 }
 
 #[derive(Debug, Subcommand)]
@@ -100,12 +123,12 @@ async fn main() -> Result<()> {
     let runtime: Arc<dyn RuntimeService> = if args.fake_runtime {
         Arc::new(EchoRuntimeService)
     } else {
+        let mut config =
+            LocalRuntimeConfig::new(data_dir.join("workspaces"), format!("http://{}", args.bind));
+        config.turn_idle_timeout = Duration::from_secs(args.turn_idle_timeout_secs);
+        config.turn_max_duration = Duration::from_secs(args.turn_max_secs);
         Arc::new(
-            LocalRuntimeService::discover(LocalRuntimeConfig::new(
-                data_dir.join("workspaces"),
-                format!("http://{}", args.bind),
-            ))
-            .context("failed to discover local runtimes")?,
+            LocalRuntimeService::discover(config).context("failed to discover local runtimes")?,
         )
     };
     let server = Server::bind(

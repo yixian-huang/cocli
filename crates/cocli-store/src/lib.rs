@@ -54,7 +54,7 @@ pub use workspace::{
 };
 
 /// Latest SQLite schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: i64 = 20;
+pub const CURRENT_SCHEMA_VERSION: i64 = 21;
 
 /// Errors returned by the local SQLite store.
 #[derive(Debug, thiserror::Error)]
@@ -3212,7 +3212,7 @@ impl Store {
             let result = query(
                 "UPDATE delivery_queue \
                  SET state = 'in_flight', attempts = attempts + 1, \
-                     last_error = NULL, updated_at = ? \
+                     last_error = NULL, accepted_at = NULL, updated_at = ? \
                  WHERE id = ? AND state = 'pending'",
             )
             .bind(now)
@@ -3248,7 +3248,7 @@ impl Store {
         let result = query(
             "UPDATE delivery_queue \
              SET state = 'in_flight', attempts = attempts + 1, \
-                 last_error = NULL, updated_at = ? \
+                 last_error = NULL, accepted_at = NULL, updated_at = ? \
              WHERE id = ? AND state = 'pending' \
                AND next_attempt_at <= ? AND attempts < ? \
                AND EXISTS (SELECT 1 FROM agents \
@@ -3287,6 +3287,79 @@ impl Store {
         Ok(result.rows_affected())
     }
 
+    /// Records that the Runtime took an in-flight delivery into a turn.
+    ///
+    /// A delivery that fails after this point is exhausted instead of being
+    /// retried automatically, because the turn may already have side effects.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the update fails.
+    pub async fn mark_delivery_accepted(&self, delivery_id: Uuid) -> Result<(), StoreError> {
+        let now = Utc::now();
+        query(
+            "UPDATE delivery_queue SET accepted_at = ?, updated_at = ? \
+             WHERE id = ? AND state = 'in_flight'",
+        )
+        .bind(now)
+        .bind(now)
+        .bind(delivery_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Requeues an exhausted delivery with a fresh retry budget.
+    ///
+    /// Returns `None` when the delivery does not exist or is not exhausted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the update or follow-up query fails.
+    pub async fn retry_delivery(&self, delivery_id: Uuid) -> Result<Option<Delivery>, StoreError> {
+        let now = Utc::now();
+        let row = query(
+            "UPDATE delivery_queue \
+             SET state = 'pending', attempts = 0, next_attempt_at = ?, \
+                 last_error = NULL, accepted_at = NULL, updated_at = ? \
+             WHERE id = ? AND state = 'exhausted' \
+             RETURNING id, agent_id, channel_id, message_id, seq, state, attempts, \
+             next_attempt_at, last_error, created_at, updated_at",
+        )
+        .bind(now)
+        .bind(now)
+        .bind(delivery_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(delivery_row_from_sqlite)
+            .transpose()?
+            .map(Delivery::try_from)
+            .transpose()
+    }
+
+    /// Lists a channel's deliveries that have not completed yet.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the query or persisted enum decoding fails.
+    pub async fn list_open_channel_deliveries(
+        &self,
+        channel_id: Uuid,
+    ) -> Result<Vec<Delivery>, StoreError> {
+        let rows = query(
+            "SELECT id, agent_id, channel_id, message_id, seq, state, attempts, \
+             next_attempt_at, last_error, created_at, updated_at \
+             FROM delivery_queue WHERE channel_id = ? ORDER BY seq, created_at, agent_id",
+        )
+        .bind(channel_id)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(delivery_row_from_sqlite)
+            .map(|row| row.and_then(Delivery::try_from))
+            .collect()
+    }
+
     /// Returns an in-flight delivery to the retry queue or exhausts it.
     ///
     /// # Errors
@@ -3318,21 +3391,36 @@ impl Store {
 
     /// Releases all in-flight rows after a process restart.
     ///
+    /// Rows the Runtime had not accepted go back to the queue. Rows it had
+    /// accepted were interrupted mid-turn, so they are exhausted for the user
+    /// to retry instead of being run again automatically.
+    ///
     /// # Errors
     ///
-    /// Returns [`StoreError`] when the update fails.
+    /// Returns [`StoreError`] when the transaction fails.
     pub async fn release_in_flight_deliveries(&self) -> Result<u64, StoreError> {
         let now = Utc::now();
-        let result = query(
+        let mut transaction = self.pool.begin().await?;
+        let interrupted = query(
+            "UPDATE delivery_queue \
+             SET state = 'exhausted', last_error = ?, updated_at = ? \
+             WHERE state = 'in_flight' AND accepted_at IS NOT NULL",
+        )
+        .bind(INTERRUPTED_BY_RESTART)
+        .bind(now)
+        .execute(&mut *transaction)
+        .await?;
+        let released = query(
             "UPDATE delivery_queue \
              SET state = 'pending', next_attempt_at = ?, updated_at = ? \
              WHERE state = 'in_flight'",
         )
         .bind(now)
         .bind(now)
-        .execute(&self.pool)
+        .execute(&mut *transaction)
         .await?;
-        Ok(result.rows_affected())
+        transaction.commit().await?;
+        Ok(interrupted.rows_affected() + released.rows_affected())
     }
 
     /// Persists an assistant reply and removes its delivery in one transaction.
@@ -3947,6 +4035,11 @@ async fn apply_schema(pool: &SqlitePool) -> Result<(), sqlx_core::Error> {
             "product_mode",
             include_str!("../migrations/0020_product_mode.sql"),
         ),
+        (
+            21,
+            "delivery_accepted",
+            include_str!("../migrations/0021_delivery_accepted.sql"),
+        ),
     ] {
         let applied_name: Option<String> =
             query_scalar("SELECT name FROM cocli_schema_migrations WHERE version = ?")
@@ -4297,6 +4390,9 @@ fn workspace_binding_from_row(row: SqliteRow) -> Result<WorkspaceBinding, StoreE
         error_message: row.try_get("error_message")?,
     })
 }
+
+const INTERRUPTED_BY_RESTART: &str =
+    "cocli restarted while the runtime was working on this message; not retried automatically";
 
 fn delivery_policy_for_status(status: AgentStatus) -> &'static str {
     match status {

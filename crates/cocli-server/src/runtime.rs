@@ -43,6 +43,13 @@ use tokio::sync::{broadcast, mpsc, oneshot, Mutex, RwLock};
 use tokio::time::Instant;
 use uuid::Uuid;
 
+/// Default idle limit for one task turn: long builds and test runs can stay
+/// silent for minutes between tool events.
+pub const DEFAULT_TURN_IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+/// Default hard ceiling for one task turn.
+pub const DEFAULT_TURN_MAX_DURATION: Duration = Duration::from_secs(2 * 60 * 60);
+
 /// Inputs used to discover and run local CLI runtimes.
 #[derive(Clone, Debug)]
 pub struct LocalRuntimeConfig {
@@ -52,8 +59,12 @@ pub struct LocalRuntimeConfig {
     pub server_url: String,
     /// Local bridge capability token.
     pub auth_token: String,
-    /// Maximum time allowed for one initialization or task turn.
+    /// Maximum time allowed for runtime startup and its initialization turn.
     pub turn_timeout: Duration,
+    /// A task turn is aborted after this long without any runtime event.
+    pub turn_idle_timeout: Duration,
+    /// Hard ceiling for one task turn, however active it stays.
+    pub turn_max_duration: Duration,
     /// Retry delays for the five watchdog restart attempts.
     pub watchdog_backoff: [Duration; 5],
     /// Retry delays for quota/rate-limit recovery probes.
@@ -61,13 +72,15 @@ pub struct LocalRuntimeConfig {
 }
 
 impl LocalRuntimeConfig {
-    /// Creates a local runtime configuration with a two-minute turn budget.
+    /// Creates a local runtime configuration with default startup and turn limits.
     pub fn new(workspace_root: PathBuf, server_url: String) -> Self {
         Self {
             workspace_root,
             server_url,
             auth_token: String::new(),
             turn_timeout: Duration::from_secs(120),
+            turn_idle_timeout: DEFAULT_TURN_IDLE_TIMEOUT,
+            turn_max_duration: DEFAULT_TURN_MAX_DURATION,
             watchdog_backoff: [
                 Duration::from_secs(1),
                 Duration::from_secs(2),
@@ -111,6 +124,8 @@ struct LocalSessionHandle {
 enum LocalSessionCommand {
     Reply {
         delivery: AgentDeliverMsg,
+        /// Signalled once the runtime has taken the message into a turn.
+        accepted: Option<oneshot::Sender<()>>,
         reply: oneshot::Sender<Result<String, RuntimeError>>,
     },
     Cancel {
@@ -132,11 +147,34 @@ struct ActiveReply {
     reply: Option<oneshot::Sender<Result<String, RuntimeError>>>,
     text: String,
     last_error: Option<String>,
+    /// Hard ceiling for the turn; `None` once the timeout has fired.
     deadline: Option<Instant>,
+    last_activity: Instant,
     started_at: chrono::DateTime<chrono::Utc>,
     channel_id: Uuid,
     source_message_id: Option<Uuid>,
     entries: Vec<serde_json::Value>,
+}
+
+impl ActiveReply {
+    /// When the turn times out: the earlier of its hard ceiling and the idle
+    /// limit counted from the last runtime event.
+    fn timeout_at(&self, idle: Duration) -> Option<Instant> {
+        self.deadline.map(|max| max.min(self.last_activity + idle))
+    }
+}
+
+/// Records runtime activity for the active turn and passes the event through.
+fn note_turn_activity(
+    active: &mut Option<ActiveReply>,
+    event: Option<DriverEvent>,
+) -> Option<DriverEvent> {
+    if event.is_some() {
+        if let Some(turn) = active.as_mut() {
+            turn.last_activity = Instant::now();
+        }
+    }
+    event
 }
 
 struct LocalSessionContext {
@@ -351,7 +389,12 @@ impl LocalRuntimeService {
         status
     }
 
-    async fn run_reply(&self, agent: &Agent, message: &Message) -> Result<String, RuntimeError> {
+    async fn run_reply(
+        &self,
+        agent: &Agent,
+        message: &Message,
+        accepted: Option<oneshot::Sender<()>>,
+    ) -> Result<String, RuntimeError> {
         let handle = self.session_handle(agent).await?;
         let delivery = AgentDeliverMsg {
             agent_id: agent.id.to_string(),
@@ -374,6 +417,7 @@ impl LocalRuntimeService {
             .command_tx
             .send(LocalSessionCommand::Reply {
                 delivery,
+                accepted,
                 reply: reply_tx,
             })
             .await
@@ -415,7 +459,16 @@ impl RuntimeService for LocalRuntimeService {
     }
 
     async fn reply(&self, agent: &Agent, message: &Message) -> Result<String, RuntimeError> {
-        self.run_reply(agent, message).await
+        self.run_reply(agent, message, None).await
+    }
+
+    async fn reply_tracked(
+        &self,
+        agent: &Agent,
+        message: &Message,
+        accepted: oneshot::Sender<()>,
+    ) -> Result<String, RuntimeError> {
+        self.run_reply(agent, message, Some(accepted)).await
     }
 
     async fn start(&self, agent: &Agent) -> Result<RuntimeSessionStatus, RuntimeError> {
@@ -1395,7 +1448,8 @@ async fn run_local_session(
         bridge_token_provider,
         live_event_sink,
     } = context;
-    let turn_timeout = config.turn_timeout;
+    let turn_idle_timeout = config.turn_idle_timeout;
+    let turn_max_duration = config.turn_max_duration;
     let mut active: Option<ActiveReply> = None;
     let mut event_rx_live = true;
     let mut quota_recovery: Option<QuotaRecovery> = None;
@@ -1425,13 +1479,13 @@ async fn run_local_session(
     loop {
         let deadline = active
             .as_ref()
-            .and_then(|turn| turn.deadline)
+            .and_then(|turn| turn.timeout_at(turn_idle_timeout))
             .unwrap_or_else(|| Instant::now() + Duration::from_secs(365 * 24 * 60 * 60));
         let deadline_live = active.as_ref().and_then(|turn| turn.deadline).is_some();
 
         tokio::select! {
             command = commands.recv() => match command {
-                Some(LocalSessionCommand::Reply { delivery, reply }) => {
+                Some(LocalSessionCommand::Reply { delivery, accepted, reply }) => {
                     if active.is_some() {
                         let _ = reply.send(Err(RuntimeError::Busy(
                             "agent already has an active turn".to_owned(),
@@ -1449,11 +1503,16 @@ async fn run_local_session(
                             }
                             metrics.inc_local_turn_started();
                             metrics.inc_local_active_turns();
+                            if let Some(accepted) = accepted {
+                                let _ = accepted.send(());
+                            }
+                            let now = Instant::now();
                             active = Some(ActiveReply {
                                 reply: Some(reply),
                                 text: String::new(),
                                 last_error: None,
-                                deadline: Some(Instant::now() + turn_timeout),
+                                deadline: Some(now + turn_max_duration),
+                                last_activity: now,
                                 started_at: chrono::Utc::now(),
                                 channel_id,
                                 source_message_id,
@@ -1602,7 +1661,7 @@ async fn run_local_session(
                     break;
                 }
             },
-            event = running.state.event_rx.recv(), if event_rx_live => match event {
+            event = running.state.event_rx.recv(), if event_rx_live => match note_turn_activity(&mut active, event) {
                 Some(DriverEvent::SessionStarted { session_id }) => {
                     running.state.session_id.clone_from(&session_id);
                     status.write().await.session_id = session_id;
@@ -2130,7 +2189,14 @@ async fn run_local_session(
             },
             _ = tokio::time::sleep_until(deadline), if deadline_live => {
                 metrics.inc_local_turn_timed_out();
+                let mut limit = format!(
+                    "no runtime activity for {}s",
+                    turn_idle_timeout.as_secs()
+                );
                 if let Some(turn) = active.as_mut() {
+                    if turn.deadline.is_some_and(|max| max <= Instant::now()) {
+                        limit = format!("exceeded {}s", turn_max_duration.as_secs());
+                    }
                     turn.deadline = None;
                 }
                 let cancel_error = running.turn_cancel().await.err();
@@ -2141,11 +2207,12 @@ async fn run_local_session(
                         "failed to request cancellation for timed-out turn"
                     );
                 }
-                let reason = cancel_error
-                    .as_deref()
-                    .map_or("runtime turn timed out", |_| {
-                        "runtime turn timed out and cancellation failed"
-                    });
+                let reason = if cancel_error.is_some() {
+                    format!("runtime turn timed out ({limit}) and cancellation failed")
+                } else {
+                    format!("runtime turn timed out ({limit})")
+                };
+                let reason = reason.as_str();
                 if let Some(turn) = active.as_mut() {
                     persist_history!(record_aborted_turn(
                         &history_sink,
@@ -2538,6 +2605,120 @@ mod tests {
         fn skill_search_paths(&self, _workspace: &Path) -> Vec<PathBuf> {
             Vec::new()
         }
+    }
+
+    /// Fake runtime whose turns follow a marker in the message: `__SLOW__`
+    /// reports for 1.2s before finishing, `__HANG__` never reports, and
+    /// `__FOREVER__` reports without ever finishing.
+    struct ScriptedDriver;
+
+    #[async_trait]
+    impl Driver for ScriptedDriver {
+        fn name(&self) -> &str {
+            "scripted"
+        }
+
+        fn mcp_tool_prefix(&self) -> &str {
+            ""
+        }
+
+        fn busy_delivery_mode(&self) -> BusyDeliveryMode {
+            BusyDeliveryMode::Direct
+        }
+
+        fn requires_initial_prompt(&self) -> bool {
+            true
+        }
+
+        fn env_propagation(&self) -> EnvPropagation {
+            EnvPropagation::Inherit
+        }
+
+        fn skill_compatibility(&self) -> SkillCompatibility {
+            SkillCompatibility::Supported
+        }
+
+        fn prepare_workspace(
+            &self,
+            _work_dir: &Path,
+            _config: &DriverAgentConfig,
+            _agent_id: &str,
+            _system_prompt: &str,
+        ) -> Result<(), DriverError> {
+            Ok(())
+        }
+
+        fn spawn(&self, _cfg: &SpawnConfig) -> Result<tokio::process::Child, DriverError> {
+            Command::new("/bin/sh")
+                .arg("-c")
+                .arg(
+                    r#"printf 'session\n'
+while IFS= read -r line; do
+  case "$line" in
+    *__HANG__*) ;;
+    *__FOREVER__*) while :; do printf 'text:tick\n'; sleep 0.1; done ;;
+    *__SLOW__*) i=0; while [ "$i" -lt 12 ]; do printf 'text:tick\n'; sleep 0.1; i=$((i+1)); done
+      printf 'text:%s\n' "$line"; printf 'turn\n' ;;
+    *) printf 'text:%s\n' "$line"; printf 'turn\n' ;;
+  esac
+done"#,
+                )
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .map_err(DriverError::Io)
+        }
+
+        fn parse_event(&self, line: &str) -> Vec<DriverEvent> {
+            FakeDriver.parse_event(line)
+        }
+
+        fn encode_stdin_message(
+            &self,
+            text: &str,
+            _session_id: Option<&str>,
+            _mode: MessageMode,
+        ) -> Option<String> {
+            Some(encode_test_line(text))
+        }
+
+        fn supports_turn_cancel(&self) -> bool {
+            true
+        }
+
+        fn skill_search_paths(&self, _workspace: &Path) -> Vec<PathBuf> {
+            Vec::new()
+        }
+    }
+
+    fn scripted_service(
+        temp: &tempfile::TempDir,
+        turn_idle_timeout: Duration,
+        turn_max_duration: Duration,
+    ) -> LocalRuntimeService {
+        let mut registry = RuntimeRegistry::new();
+        registry.register(Arc::new(ScriptedDriver));
+        let catalog = registry.discover(
+            &[RuntimeSpec::new("scripted", "/bin/sh")
+                .with_models(vec![RuntimeModel::new("test-model", "Test Model")])],
+            &SystemRuntimeProbe::with_path(None),
+        );
+        LocalRuntimeService::from_catalog(
+            registry,
+            catalog,
+            LocalRuntimeConfig {
+                workspace_root: temp.path().join("workspaces"),
+                server_url: "http://127.0.0.1:8090".to_owned(),
+                auth_token: String::new(),
+                turn_timeout: Duration::from_secs(5),
+                turn_idle_timeout,
+                turn_max_duration,
+                watchdog_backoff: [Duration::from_millis(1); 5],
+                recovery_backoff: [Duration::from_millis(1); 5],
+            },
+        )
     }
 
     struct PromptCaptureDriver {
@@ -3176,6 +3357,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reporting_turn_outlives_the_idle_limit() {
+        let temp = tempdir().expect("temp directory");
+        let _pid_guard = TestPidDirGuard::new(&temp.path().join("pids"));
+        let service = scripted_service(&temp, Duration::from_millis(400), Duration::from_secs(10));
+        let agent = test_agent("scripted");
+        service.start(&agent).await.expect("runtime starts");
+
+        let started = Instant::now();
+        let reply = service
+            .reply(&agent, &test_message(&agent, 1, "__SLOW__ ship it"))
+            .await
+            .expect("a turn that keeps reporting completes");
+
+        assert!(reply.contains("ship it"));
+        assert!(started.elapsed() >= Duration::from_millis(1200));
+    }
+
+    #[tokio::test]
+    async fn silent_turn_times_out_at_the_idle_limit() {
+        let temp = tempdir().expect("temp directory");
+        let _pid_guard = TestPidDirGuard::new(&temp.path().join("pids"));
+        let service = scripted_service(&temp, Duration::from_millis(300), Duration::from_secs(10));
+        let agent = test_agent("scripted");
+        service.start(&agent).await.expect("runtime starts");
+
+        let started = Instant::now();
+        let error = service
+            .reply(&agent, &test_message(&agent, 1, "__HANG__"))
+            .await
+            .expect_err("a silent turn times out");
+
+        assert!(error.to_string().contains("no runtime activity"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn reporting_turn_still_stops_at_the_max_duration() {
+        let temp = tempdir().expect("temp directory");
+        let _pid_guard = TestPidDirGuard::new(&temp.path().join("pids"));
+        let service = scripted_service(
+            &temp,
+            Duration::from_millis(400),
+            Duration::from_millis(900),
+        );
+        let agent = test_agent("scripted");
+        service.start(&agent).await.expect("runtime starts");
+
+        let error = service
+            .reply(&agent, &test_message(&agent, 1, "__FOREVER__"))
+            .await
+            .expect_err("an endless turn hits the ceiling");
+
+        assert!(error.to_string().contains("exceeded"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn reply_tracked_signals_acceptance_before_the_turn_finishes() {
+        let temp = tempdir().expect("temp directory");
+        let _pid_guard = TestPidDirGuard::new(&temp.path().join("pids"));
+        let service = scripted_service(&temp, Duration::from_secs(5), Duration::from_secs(10));
+        let agent = test_agent("scripted");
+        let message = test_message(&agent, 1, "__SLOW__ tracked");
+        let (accepted_tx, mut accepted_rx) = oneshot::channel();
+        let mut reply = service.reply_tracked(&agent, &message, accepted_tx);
+
+        let accepted = tokio::select! {
+            accepted = &mut accepted_rx => accepted,
+            _ = &mut reply => panic!("turn finished before acceptance was signalled"),
+        };
+
+        assert!(accepted.is_ok());
+        assert!(reply.await.expect("turn completes").contains("tracked"));
+    }
+
+    #[tokio::test]
     async fn completes_a_reply_through_agent_actor() {
         let temp = tempdir().expect("temp directory");
         let _pid_guard = TestPidDirGuard::new(&temp.path().join("pids"));
@@ -3194,6 +3450,8 @@ mod tests {
                 server_url: "http://127.0.0.1:8090".to_owned(),
                 auth_token: String::new(),
                 turn_timeout: Duration::from_secs(2),
+                turn_idle_timeout: Duration::from_secs(2),
+                turn_max_duration: Duration::from_secs(2),
                 watchdog_backoff: [Duration::from_millis(1); 5],
                 recovery_backoff: [Duration::from_millis(1); 5],
             },
@@ -3302,6 +3560,8 @@ mod tests {
                 server_url: "http://127.0.0.1:8090".to_owned(),
                 auth_token: String::new(),
                 turn_timeout: Duration::from_secs(2),
+                turn_idle_timeout: Duration::from_secs(2),
+                turn_max_duration: Duration::from_secs(2),
                 watchdog_backoff: [Duration::from_millis(1); 5],
                 recovery_backoff: [Duration::from_millis(1); 5],
             },
@@ -3373,6 +3633,8 @@ mod tests {
             server_url: "http://127.0.0.1:8090".to_owned(),
             auth_token: String::new(),
             turn_timeout: Duration::from_secs(2),
+            turn_idle_timeout: Duration::from_secs(2),
+            turn_max_duration: Duration::from_secs(2),
             watchdog_backoff: [Duration::from_millis(1); 5],
             recovery_backoff: [Duration::from_millis(1); 5],
         };
@@ -3446,6 +3708,8 @@ mod tests {
                 server_url: "http://127.0.0.1:8090".to_owned(),
                 auth_token: String::new(),
                 turn_timeout: Duration::from_secs(2),
+                turn_idle_timeout: Duration::from_secs(2),
+                turn_max_duration: Duration::from_secs(2),
                 watchdog_backoff: [Duration::from_millis(1); 5],
                 recovery_backoff: [Duration::from_millis(1); 5],
             },
@@ -3514,6 +3778,8 @@ mod tests {
                 server_url: "http://127.0.0.1:8090".to_owned(),
                 auth_token: String::new(),
                 turn_timeout: Duration::from_secs(2),
+                turn_idle_timeout: Duration::from_secs(2),
+                turn_max_duration: Duration::from_secs(2),
                 watchdog_backoff: [Duration::from_millis(1); 5],
                 recovery_backoff: [Duration::from_millis(1); 5],
             },
@@ -3551,6 +3817,8 @@ mod tests {
                 server_url: "http://127.0.0.1:8090".to_owned(),
                 auth_token: String::new(),
                 turn_timeout: Duration::from_secs(2),
+                turn_idle_timeout: Duration::from_secs(2),
+                turn_max_duration: Duration::from_secs(2),
                 watchdog_backoff: [Duration::from_millis(1); 5],
                 recovery_backoff: [Duration::from_millis(1); 5],
             },
@@ -3620,6 +3888,8 @@ mod tests {
                 server_url: "http://127.0.0.1:8090".to_owned(),
                 auth_token: String::new(),
                 turn_timeout: Duration::from_secs(2),
+                turn_idle_timeout: Duration::from_secs(2),
+                turn_max_duration: Duration::from_secs(2),
                 watchdog_backoff: [Duration::from_millis(1); 5],
                 recovery_backoff: [Duration::from_millis(1); 5],
             },
@@ -3679,6 +3949,8 @@ mod tests {
                 server_url: "http://127.0.0.1:8090".to_owned(),
                 auth_token: String::new(),
                 turn_timeout: Duration::from_secs(2),
+                turn_idle_timeout: Duration::from_secs(2),
+                turn_max_duration: Duration::from_secs(2),
                 watchdog_backoff: [Duration::from_millis(1); 5],
                 recovery_backoff: [Duration::from_millis(1); 5],
             },
@@ -3737,6 +4009,8 @@ mod tests {
                 server_url: "http://127.0.0.1:8090".to_owned(),
                 auth_token: String::new(),
                 turn_timeout: Duration::from_secs(2),
+                turn_idle_timeout: Duration::from_secs(2),
+                turn_max_duration: Duration::from_secs(2),
                 watchdog_backoff: [Duration::from_millis(1); 5],
                 recovery_backoff: [Duration::from_millis(1); 5],
             },
@@ -3793,6 +4067,8 @@ mod tests {
                 server_url: "http://127.0.0.1:8090".to_owned(),
                 auth_token: String::new(),
                 turn_timeout: Duration::from_secs(2),
+                turn_idle_timeout: Duration::from_secs(2),
+                turn_max_duration: Duration::from_secs(2),
                 watchdog_backoff: [Duration::from_millis(1); 5],
                 recovery_backoff: [Duration::from_millis(1); 5],
             },
@@ -3850,6 +4126,8 @@ mod tests {
                 server_url: "http://127.0.0.1:8090".to_owned(),
                 auth_token: String::new(),
                 turn_timeout: Duration::from_secs(2),
+                turn_idle_timeout: Duration::from_secs(2),
+                turn_max_duration: Duration::from_secs(2),
                 watchdog_backoff: [Duration::from_millis(1); 5],
                 recovery_backoff: [Duration::from_millis(1); 5],
             },
@@ -3937,6 +4215,8 @@ mod tests {
                 server_url: "http://127.0.0.1:8090".to_owned(),
                 auth_token: String::new(),
                 turn_timeout: Duration::from_secs(2),
+                turn_idle_timeout: Duration::from_secs(2),
+                turn_max_duration: Duration::from_secs(2),
                 watchdog_backoff: [Duration::from_millis(1); 5],
                 recovery_backoff: [Duration::from_millis(1); 5],
             },
@@ -3978,6 +4258,8 @@ mod tests {
                 server_url: "http://127.0.0.1:8090".to_owned(),
                 auth_token: String::new(),
                 turn_timeout: Duration::from_secs(2),
+                turn_idle_timeout: Duration::from_secs(2),
+                turn_max_duration: Duration::from_secs(2),
                 watchdog_backoff: [Duration::from_millis(1); 5],
                 recovery_backoff: [Duration::from_millis(1); 5],
             },
@@ -4021,6 +4303,8 @@ mod tests {
                 server_url: "http://127.0.0.1:8090".to_owned(),
                 auth_token: String::new(),
                 turn_timeout: Duration::from_secs(2),
+                turn_idle_timeout: Duration::from_secs(2),
+                turn_max_duration: Duration::from_secs(2),
                 watchdog_backoff: [Duration::from_millis(1); 5],
                 recovery_backoff: [Duration::from_millis(1); 5],
             },
@@ -4073,6 +4357,8 @@ mod tests {
                 server_url: "http://127.0.0.1:8090".to_owned(),
                 auth_token: String::new(),
                 turn_timeout: Duration::from_secs(2),
+                turn_idle_timeout: Duration::from_secs(2),
+                turn_max_duration: Duration::from_secs(2),
                 watchdog_backoff: [Duration::from_millis(1); 5],
                 recovery_backoff: [Duration::from_millis(1); 5],
             },

@@ -23,7 +23,7 @@ use cocli_store::{
     WorkspaceProviderKey,
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::{watch, Mutex, Notify};
+use tokio::sync::{oneshot, watch, Mutex, Notify};
 use uuid::Uuid;
 
 pub use cocli_driver_core::{
@@ -894,6 +894,26 @@ pub trait RuntimeService: Send + Sync {
     /// Returns [`RuntimeError`] when the runtime cannot complete delivery.
     async fn reply(&self, agent: &Agent, message: &Message) -> Result<String, RuntimeError>;
 
+    /// Delivers a user message like [`RuntimeService::reply`] and signals
+    /// `accepted` once the runtime has taken the message into a turn.
+    ///
+    /// The delivery worker retries failures that happen before acceptance and
+    /// never retries failures after it. Runtimes that cannot tell the two apart
+    /// keep this default, which never signals acceptance.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when the runtime cannot complete delivery.
+    async fn reply_tracked(
+        &self,
+        agent: &Agent,
+        message: &Message,
+        accepted: oneshot::Sender<()>,
+    ) -> Result<String, RuntimeError> {
+        drop(accepted);
+        self.reply(agent, message).await
+    }
+
     /// Ensures a live local session exists for an agent.
     async fn start(&self, agent: &Agent) -> Result<RuntimeSessionStatus, RuntimeError> {
         Ok(RuntimeSessionStatus::stateless(agent, true))
@@ -1221,6 +1241,8 @@ pub struct DeliveryConfig {
     pub batch_size: i64,
     pub max_attempts: i64,
     pub poll_interval: Duration,
+    /// Outer safety net for one attempt. Runtimes enforce their own idle and
+    /// maximum turn limits; keep this above the runtime's maximum turn.
     pub attempt_timeout: Duration,
     pub base_backoff: Duration,
     pub max_backoff: Duration,
@@ -1232,7 +1254,7 @@ impl Default for DeliveryConfig {
             batch_size: 32,
             max_attempts: 10,
             poll_interval: Duration::from_secs(3),
-            attempt_timeout: Duration::from_secs(3 * 60),
+            attempt_timeout: Duration::from_secs(6 * 60 * 60),
             base_backoff: Duration::from_secs(2),
             max_backoff: Duration::from_secs(5 * 60),
         }
@@ -1366,23 +1388,18 @@ impl DeliveryCoordinator {
             let Some(message) = self.store.get_message(delivery.message_id).await? else {
                 continue;
             };
+            let store = self.store.clone();
             let runtime = Arc::clone(&self.runtime);
             let attempt_timeout = self.config.attempt_timeout;
             let task_delivery = delivery.clone();
-            let handle = tasks.spawn(async move {
-                match tokio::time::timeout(attempt_timeout, runtime.reply(&agent, &message)).await {
-                    Ok(result) => result.map_err(DeliveryAttemptError::Retryable),
-                    Err(_) => match runtime.stop(agent.id).await {
-                        Ok(()) => Err(DeliveryAttemptError::Retryable(RuntimeError::Delivery(
-                            "durable delivery attempt timed out; runtime was stopped before retry"
-                                .to_owned(),
-                        ))),
-                        Err(stop_error) => Err(DeliveryAttemptError::Indeterminate(format!(
-                            "durable delivery attempt timed out and runtime stop failed; refusing automatic retry: {stop_error}"
-                        ))),
-                    },
-                }
-            });
+            let handle = tasks.spawn(run_delivery_attempt(
+                store,
+                runtime,
+                agent,
+                message,
+                delivery.id,
+                attempt_timeout,
+            ));
             task_deliveries.insert(handle.id(), (index, task_delivery));
         }
 
@@ -1430,7 +1447,7 @@ impl DeliveryCoordinator {
                     let next_attempt_at = Utc::now()
                         + chrono::Duration::from_std(self.backoff(delivery.attempts))
                             .unwrap_or_else(|_| chrono::Duration::minutes(5));
-                    let _ = self
+                    let deferred = self
                         .store
                         .defer_delivery(
                             delivery.id,
@@ -1439,16 +1456,33 @@ impl DeliveryCoordinator {
                             self.config.max_attempts,
                         )
                         .await?;
+                    self.emit_delivery_deferred(deferred).await;
                 }
                 Err(DeliveryAttemptError::Indeterminate(error)) => {
-                    let _ = self
+                    let deferred = self
                         .store
                         .defer_delivery(delivery.id, &error, Utc::now(), delivery.attempts)
                         .await?;
+                    self.emit_delivery_deferred(deferred).await;
                 }
             }
         }
         Ok(batch)
+    }
+
+    async fn emit_delivery_deferred(&self, delivery: Option<Delivery>) {
+        let Some(delivery) = delivery else {
+            return;
+        };
+        self.live_events
+            .emit(LiveEvent::new(
+                "delivery_deferred",
+                Some(delivery.channel_id),
+                Some(delivery.agent_id),
+                Some(delivery.message_id),
+                serde_json::json!({ "delivery": delivery }),
+            ))
+            .await;
     }
 
     fn backoff(&self, attempts: i64) -> Duration {
@@ -1457,6 +1491,65 @@ impl DeliveryCoordinator {
             .base_backoff
             .saturating_mul(1_u32 << exponent)
             .min(self.config.max_backoff)
+    }
+}
+
+/// Runs one delivery attempt and classifies its failure.
+///
+/// Failures before the runtime accepts the message are retryable. After it has
+/// accepted the message the turn may already have side effects, so a failure is
+/// exhausted for the user to retry instead of being run again automatically.
+async fn run_delivery_attempt(
+    store: Store,
+    runtime: Arc<dyn RuntimeService>,
+    agent: Agent,
+    message: Message,
+    delivery_id: Uuid,
+    attempt_timeout: Duration,
+) -> Result<String, DeliveryAttemptError> {
+    let (accepted_tx, mut accepted_rx) = oneshot::channel();
+    let mut accepted = false;
+    let mut acceptance_pending = true;
+    let mut reply = runtime.reply_tracked(&agent, &message, accepted_tx);
+    let attempt = tokio::time::timeout(attempt_timeout, async {
+        loop {
+            tokio::select! {
+                result = &mut reply => break result,
+                signal = &mut accepted_rx, if acceptance_pending => {
+                    acceptance_pending = false;
+                    if signal.is_ok() {
+                        accepted = true;
+                        if let Err(error) = store.mark_delivery_accepted(delivery_id).await {
+                            tracing::warn!(%error, %delivery_id, "failed to record delivery acceptance");
+                        }
+                    }
+                }
+            }
+        }
+    })
+    .await;
+    drop(reply);
+    if acceptance_pending && accepted_rx.try_recv().is_ok() {
+        accepted = true;
+    }
+    match attempt {
+        Ok(Ok(content)) => Ok(content),
+        Ok(Err(error)) if accepted => Err(DeliveryAttemptError::Indeterminate(format!(
+            "runtime accepted this message and then failed; not retried automatically: {error}"
+        ))),
+        Ok(Err(error)) => Err(DeliveryAttemptError::Retryable(error)),
+        Err(_) => match runtime.stop(agent.id).await {
+            Ok(()) if accepted => Err(DeliveryAttemptError::Indeterminate(
+                "durable delivery attempt timed out after the runtime accepted it; runtime was stopped and the message is not retried automatically"
+                    .to_owned(),
+            )),
+            Ok(()) => Err(DeliveryAttemptError::Retryable(RuntimeError::Delivery(
+                "durable delivery attempt timed out; runtime was stopped before retry".to_owned(),
+            ))),
+            Err(stop_error) => Err(DeliveryAttemptError::Indeterminate(format!(
+                "durable delivery attempt timed out and runtime stop failed; refusing automatic retry: {stop_error}"
+            ))),
+        },
     }
 }
 
@@ -1599,6 +1692,7 @@ fn router_with_delivery_config_and_live_events(
         .route("/api/metrics", get(runtime_metrics))
         .route("/api/search", get(global_search))
         .route("/api/deliveries/stats", get(delivery_stats))
+        .route("/api/deliveries/:delivery_id/retry", post(retry_delivery))
         .route("/api/runtimes", get(list_runtimes))
         .route("/api/product", get(get_product).put(put_product))
         .route("/api/channels", get(list_channels).post(create_channel))
@@ -1622,6 +1716,10 @@ fn router_with_delivery_config_and_live_events(
         .route(
             "/api/channels/:channel_id/messages",
             get(list_messages).post(post_message),
+        )
+        .route(
+            "/api/channels/:channel_id/deliveries",
+            get(list_channel_deliveries),
         )
         .route(
             "/api/channels/:channel_id/tasks",
@@ -1650,6 +1748,10 @@ fn router_with_delivery_config_and_live_events(
         .route(
             "/api/agents/:agent_id/messages",
             get(list_agent_messages).post(post_agent_message),
+        )
+        .route(
+            "/api/agents/:agent_id/deliveries",
+            get(list_agent_deliveries),
         )
         .route(
             "/api/agents/:agent_id/workspaces",
@@ -2011,6 +2113,43 @@ async fn bridge_machine_doctor(
 
 async fn delivery_stats(State(state): State<AppState>) -> Result<Json<DeliveryStats>, ApiError> {
     Ok(Json(state.store.delivery_stats(Utc::now()).await?))
+}
+
+async fn retry_delivery(
+    State(state): State<AppState>,
+    Path(delivery_id): Path<Uuid>,
+) -> Result<(StatusCode, Json<Delivery>), ApiError> {
+    let delivery = state
+        .store
+        .retry_delivery(delivery_id)
+        .await?
+        .ok_or_else(|| ApiError::conflict("only an exhausted delivery can be retried"))?;
+    state.deliveries.wake.notify_one();
+    Ok((StatusCode::ACCEPTED, Json(delivery)))
+}
+
+async fn list_channel_deliveries(
+    State(state): State<AppState>,
+    Path(channel_id): Path<Uuid>,
+) -> Result<Json<Vec<Delivery>>, ApiError> {
+    require_channel(&state.store, channel_id).await?;
+    Ok(Json(
+        state.store.list_open_channel_deliveries(channel_id).await?,
+    ))
+}
+
+async fn list_agent_deliveries(
+    State(state): State<AppState>,
+    Path(agent_id): Path<Uuid>,
+) -> Result<Json<Vec<Delivery>>, ApiError> {
+    require_agent(&state.store, agent_id).await?;
+    let channel = state
+        .store
+        .ensure_direct_channel_for_agent(agent_id)
+        .await?;
+    Ok(Json(
+        state.store.list_open_channel_deliveries(channel.id).await?,
+    ))
 }
 
 async fn list_channels(State(state): State<AppState>) -> Result<Json<Vec<Channel>>, ApiError> {

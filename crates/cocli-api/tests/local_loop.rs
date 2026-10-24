@@ -5926,3 +5926,230 @@ async fn runtime_control_routes_expose_status_and_typed_unsupported_errors() {
         .expect("probe error")
         .contains("not supported"));
 }
+
+/// Accepts every message into a turn; the first turn then fails.
+#[derive(Debug, Default)]
+struct AcceptThenFailOnceRuntime {
+    calls: AtomicUsize,
+}
+
+#[async_trait]
+impl RuntimeService for AcceptThenFailOnceRuntime {
+    async fn list(&self) -> Vec<RuntimeInfo> {
+        FakeRuntime.list().await
+    }
+
+    async fn reply(&self, _agent: &Agent, message: &Message) -> Result<String, RuntimeError> {
+        Ok(format!("untracked: {}", message.content))
+    }
+
+    async fn reply_tracked(
+        &self,
+        _agent: &Agent,
+        message: &Message,
+        accepted: tokio::sync::oneshot::Sender<()>,
+    ) -> Result<String, RuntimeError> {
+        let _ = accepted.send(());
+        if self.calls.fetch_add(1, Ordering::Relaxed) == 0 {
+            Err(RuntimeError::Delivery(
+                "runtime crashed mid-turn".to_owned(),
+            ))
+        } else {
+            Ok(format!("retried by user: {}", message.content))
+        }
+    }
+}
+
+fn fast_delivery_config() -> DeliveryConfig {
+    DeliveryConfig {
+        batch_size: 8,
+        max_attempts: 3,
+        poll_interval: Duration::from_millis(5),
+        attempt_timeout: Duration::from_secs(1),
+        base_backoff: Duration::from_millis(5),
+        max_backoff: Duration::from_millis(5),
+    }
+}
+
+async fn wait_for_channel_messages(app: axum::Router, channel_id: &str, count: usize) -> Value {
+    let mut messages = json!([]);
+    for _ in 0..100 {
+        let (_, current) = json_request(
+            app.clone(),
+            "GET",
+            &format!("/api/channels/{channel_id}/messages"),
+            json!({}),
+        )
+        .await;
+        messages = current;
+        if messages.as_array().map(Vec::len) == Some(count) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    messages
+}
+
+#[tokio::test]
+async fn delivery_failing_after_runtime_acceptance_waits_for_user_retry() {
+    let store = Store::in_memory().await.expect("store should open");
+    let runtime = Arc::new(AcceptThenFailOnceRuntime::default());
+    let app = router_with_delivery_config(store, runtime.clone(), fast_delivery_config());
+    let (_, channel) = json_request(
+        app.clone(),
+        "POST",
+        "/api/channels",
+        json!({"name": "accepted-failure"}),
+    )
+    .await;
+    let channel_id = channel["id"].as_str().expect("channel id");
+    let _ = json_request(
+        app.clone(),
+        "POST",
+        "/api/agents",
+        json!({
+            "channel_id": channel_id,
+            "name": "crashy",
+            "runtime": "fake",
+            "model": "test-model"
+        }),
+    )
+    .await;
+
+    let (status, posted) = json_request(
+        app.clone(),
+        "POST",
+        &format!("/api/channels/{channel_id}/messages"),
+        json!({"content": "build the release"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let delivery_id = posted["pending_deliveries"][0]["id"]
+        .as_str()
+        .expect("delivery id")
+        .to_owned();
+
+    let mut open = json!([]);
+    for _ in 0..100 {
+        let (status, current) = json_request(
+            app.clone(),
+            "GET",
+            &format!("/api/channels/{channel_id}/deliveries"),
+            json!(null),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        open = current;
+        if open[0]["state"] == "exhausted" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(open.as_array().map(Vec::len), Some(1));
+    assert_eq!(open[0]["id"], delivery_id.as_str());
+    assert_eq!(open[0]["state"], "exhausted");
+    assert!(open[0]["last_error"]
+        .as_str()
+        .expect("error text")
+        .contains("not retried automatically"));
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(runtime.calls.load(Ordering::Relaxed), 1);
+
+    let (status, retried) = json_request(
+        app.clone(),
+        "POST",
+        &format!("/api/deliveries/{delivery_id}/retry"),
+        json!(null),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(retried["state"], "pending");
+    assert_eq!(retried["attempts"], 0);
+
+    let messages = wait_for_channel_messages(app.clone(), channel_id, 2).await;
+    assert_eq!(messages.as_array().map(Vec::len), Some(2));
+    assert_eq!(messages[1]["content"], "retried by user: build the release");
+    assert_eq!(runtime.calls.load(Ordering::Relaxed), 2);
+
+    let (status, _) = json_request(
+        app.clone(),
+        "POST",
+        &format!("/api/deliveries/{delivery_id}/retry"),
+        json!(null),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (_, open) = json_request(
+        app,
+        "GET",
+        &format!("/api/channels/{channel_id}/deliveries"),
+        json!(null),
+    )
+    .await;
+    assert_eq!(open, json!([]));
+}
+
+#[tokio::test]
+async fn startup_exhausts_delivery_the_runtime_had_accepted_before_restart() {
+    let temp = tempfile::tempdir().expect("temp directory");
+    let database_path = temp.path().join("cocli.sqlite3");
+    let store = Store::open(&database_path).await.expect("store opens");
+    let channel = store
+        .create_channel("restart-accepted")
+        .await
+        .expect("channel");
+    let agent = store
+        .create_agent(
+            channel.id,
+            "echo",
+            "fake",
+            Some("test-model"),
+            AgentStatus::Running,
+        )
+        .await
+        .expect("agent");
+    let message = store
+        .append_message(channel.id, None, MessageRole::User, "half done")
+        .await
+        .expect("message");
+    store
+        .enqueue_deliveries(&message, &[agent.id])
+        .await
+        .expect("enqueue");
+    let reserved = store
+        .reserve_due_deliveries(1, 3, chrono::Utc::now())
+        .await
+        .expect("reserve before crash");
+    store
+        .mark_delivery_accepted(reserved[0].id)
+        .await
+        .expect("runtime accepted before crash");
+    drop(store);
+
+    let reopened = Store::open(&database_path).await.expect("reopen");
+    let app = router_with_delivery_config(reopened, Arc::new(FakeRuntime), fast_delivery_config());
+
+    let mut open = json!([]);
+    for _ in 0..50 {
+        let (_, current) = json_request(
+            app.clone(),
+            "GET",
+            &format!("/api/channels/{}/deliveries", channel.id),
+            json!(null),
+        )
+        .await;
+        open = current;
+        if open[0]["state"] == "exhausted" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(open[0]["state"], "exhausted");
+    assert!(open[0]["last_error"]
+        .as_str()
+        .expect("error text")
+        .contains("restarted"));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let messages = wait_for_channel_messages(app, &channel.id.to_string(), 1).await;
+    assert_eq!(messages.as_array().map(Vec::len), Some(1));
+}
