@@ -45,10 +45,10 @@ Codex / Grok，也不再自己开会话。
   不覆盖 Grok / Cursor，自带一整套记忆和 skill 体系，接 omni 又要胶水。
   如果手机入口成为硬需求，再回头比较。
 - **cocli**：模型几乎一一对应——Agent 是持久身份（说明 + 两层记忆 + 可换 Runtime），直聊
-  底下是隐藏的私有 Channel，Channel 就是 Grok Bot 式的群聊，Bridge 已有
-  `agent.create --runtime`、`message.send --target`、`channel.join_agent`、
-  `reminder.schedule`、`self.fork`（`crates/cocli-bridge-config/actions.manifest.json`），
-  8 个 Runtime 含四家。
+  底下是隐藏的私有 Channel，Channel 就是 Grok Bot 式的群聊，Bridge 已实现
+  `agent.create --runtime`、`message.send --target`、`channel.join_agent`，
+  8 个 Runtime 含四家。`reminder.schedule` 只在 `actions.manifest.json` 里声明，服务端没有实现；
+  fork 只有 HTTP `/api/agents/:id/thread/fork`，不在 Bridge 路由里（2026-10-24 核对）。
 
 ## cocli 差距（附代码证据）
 
@@ -56,10 +56,10 @@ Codex / Grok，也不再自己开会话。
 |---|---|---|
 | 持久助理 + 记忆 | 有 | 动作分级规则 |
 | 一条持续对话 | 有：直聊；上下文压力跟踪 + fork + `MEMORY.md` 续接 | — |
-| 多助理协作 | 有：Bridge 建 Agent / 发消息 / 拉进 Channel | 主助理模板、交接协议 |
+| 多助理协作 | 有：Bridge 建 Agent / 发消息 / 拉进 Channel；但 Agent 发的消息和回复都不排投递，不会唤醒任何 Agent（`bridge_send_message` 走 `append_message`，`crates/cocli-api/src/lib.rs:3042`；`complete_delivery` 不扇出，`crates/cocli-store/src/lib.rs:3343`），只有用户消息会唤醒（`append_user_message_with_deliveries`）；`--target` 只认自己所在的 Channel | 唤醒与回流规则、防环、主助理模板 |
 | 手：干开发活 | Runtime cwd 固定为 `<workspace_root>/<agent_id>`（`crates/cocli-agent/src/actor.rs:93`），仓库的 `AGENTS.md` / `CLAUDE.md` / 项目配置不会自动加载 | 项目目录绑定，且 driver 不污染仓库（见下） |
 | 并发 | 一个 Agent 同一时间一个 turn，消息排队 | 派到「不同会话」= 派给不同 worker Agent；主助理只分派、不干重活 |
-| 你不在也继续 | 「A turn ends… no background continuation」（`crates/cocli-agent/src/prompt.rs`）；只有 `reminder.schedule` | 常驻进程、定时视图、少量触发器 |
+| 你不在也继续 | 「A turn ends… no background continuation」（`crates/cocli-agent/src/prompt.rs`）；`reminder.schedule` 未实现 | 常驻进程、定时视图、少量触发器 |
 | 回来找你 | HTTP 只监听 loopback（README） | 「需要你」收件箱、系统通知、可选 IM 桥 |
 | 审批 | Claude driver 以 `--dangerously-skip-permissions --permission-mode bypassPermissions` 运行（`crates/cocli-driver-claude/src/spawn.rs`） | 分级规则 + 高风险操作硬拦截 |
 | Runtime 可靠性 | 只有 Grok 有官方 smoke，其余 best-effort（`docs/SUPPORT_MATRIX.md`） | P0 实跑 Claude / Codex |
