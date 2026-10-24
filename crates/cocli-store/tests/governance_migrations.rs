@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use cocli_store::Store;
+use cocli_store::{Store, CURRENT_SCHEMA_VERSION};
 use sqlx_core::query::query;
 use sqlx_core::query_scalar::query_scalar;
 use sqlx_sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
@@ -72,6 +72,13 @@ const LEGACY_SKILL_MIGRATIONS: [(i64, &str, &str); 3] = [
         "skill_governance_managed_scopes",
         include_str!("../migrations/0019_skill_governance_managed_scopes.sql"),
     ),
+];
+
+/// Columns later migrations add to pre-governance tables. A 0012 fixture must
+/// not have them, or re-running those migrations fails on duplicate columns.
+const POST_GOVERNANCE_COLUMNS: [(&str, &str); 2] = [
+    ("cocli_installation", "product_mode"),
+    ("delivery_queue", "accepted_at"),
 ];
 
 const GOVERNANCE_TABLES: [&str; 20] = [
@@ -156,6 +163,12 @@ async fn downgrade_to_0012(path: &Path) {
             .await
             .expect("governance table should drop for lineage fixture");
     }
+    for (table, column) in POST_GOVERNANCE_COLUMNS {
+        query(&format!("ALTER TABLE {table} DROP COLUMN {column}"))
+            .execute(&pool)
+            .await
+            .expect("post-governance column should drop for lineage fixture");
+    }
     pool.close().await;
 }
 
@@ -188,7 +201,7 @@ async fn fresh_and_0012_lineages_apply_all_governance_migrations_idempotently() 
     store.close().await;
     assert_eq!(
         migration_versions(path).await,
-        (1_i64..=19).collect::<Vec<_>>()
+        (1_i64..=CURRENT_SCHEMA_VERSION).collect::<Vec<_>>()
     );
 
     let pool = connect(path).await;
@@ -201,7 +214,7 @@ async fn fresh_and_0012_lineages_apply_all_governance_migrations_idempotently() 
     reopened.close().await;
     assert_eq!(
         migration_versions(path).await,
-        (1_i64..=19).collect::<Vec<_>>()
+        (1_i64..=CURRENT_SCHEMA_VERSION).collect::<Vec<_>>()
     );
 
     downgrade_to_0012(path).await;
@@ -215,7 +228,7 @@ async fn fresh_and_0012_lineages_apply_all_governance_migrations_idempotently() 
     upgraded.close().await;
     assert_eq!(
         migration_versions(path).await,
-        (1_i64..=19).collect::<Vec<_>>()
+        (1_i64..=CURRENT_SCHEMA_VERSION).collect::<Vec<_>>()
     );
 }
 
@@ -245,7 +258,7 @@ async fn mcp_only_lineage_adds_skill_governance_without_losing_mcp_audit_data() 
     store.close().await;
     assert_eq!(
         migration_versions(path).await,
-        (1_i64..=19).collect::<Vec<_>>()
+        (1_i64..=CURRENT_SCHEMA_VERSION).collect::<Vec<_>>()
     );
 
     let pool = connect(path).await;
@@ -285,7 +298,7 @@ async fn skill_only_development_lineage_is_reconciled_without_losing_artifacts()
     store.close().await;
     assert_eq!(
         migration_versions(path).await,
-        (1_i64..=19).collect::<Vec<_>>()
+        (1_i64..=CURRENT_SCHEMA_VERSION).collect::<Vec<_>>()
     );
 
     let pool = connect(path).await;
@@ -353,6 +366,6 @@ async fn failed_governance_migration_rolls_back_and_recovers_on_restart() {
     recovered.close().await;
     assert_eq!(
         migration_versions(path).await,
-        (1_i64..=19).collect::<Vec<_>>()
+        (1_i64..=CURRENT_SCHEMA_VERSION).collect::<Vec<_>>()
     );
 }
