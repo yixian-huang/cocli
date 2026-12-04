@@ -25,8 +25,8 @@ use tokio::net::TcpListener;
 
 pub use cli_check::{run_cli_checks, CliCheckOptions, CLI_CHECK_RUNTIMES};
 pub use runtime::{
-    LocalRuntimeConfig, LocalRuntimeService, RuntimeSetupError, DEFAULT_TURN_IDLE_TIMEOUT,
-    DEFAULT_TURN_MAX_DURATION,
+    LocalRuntimeConfig, LocalRuntimeService, RuntimeSetupError, DEFAULT_IDLE_REAPER_INTERVAL,
+    DEFAULT_TURN_IDLE_TIMEOUT, DEFAULT_TURN_MAX_DURATION,
 };
 
 /// Configuration for one local cocli server.
@@ -100,6 +100,7 @@ impl Server {
         reconcile_skill_state(&store, &runtime)
             .await
             .map_err(ServerError::Runtime)?;
+        Arc::clone(&runtime).start_idle_reaper();
         let backup_router = Router::new()
             .route("/api/backups/state", get(download_state_backup))
             .with_state(BackupState {

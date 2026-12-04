@@ -58,6 +58,9 @@ pub const DEFAULT_TURN_IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// Default hard ceiling for one task turn.
 pub const DEFAULT_TURN_MAX_DURATION: Duration = Duration::from_secs(2 * 60 * 60);
 
+/// Default interval between background idle-session reaper scans.
+pub const DEFAULT_IDLE_REAPER_INTERVAL: Duration = Duration::from_secs(30);
+
 /// Inputs used to discover and run local CLI runtimes.
 #[derive(Clone, Debug)]
 pub struct LocalRuntimeConfig {
@@ -73,6 +76,8 @@ pub struct LocalRuntimeConfig {
     pub turn_idle_timeout: Duration,
     /// Hard ceiling for one task turn, however active it stays.
     pub turn_max_duration: Duration,
+    /// Interval between background idle-session hibernation/rotation scans.
+    pub idle_reaper_interval: Duration,
     /// Retry delays for the five watchdog restart attempts.
     pub watchdog_backoff: [Duration; 5],
     /// Retry delays for quota/rate-limit recovery probes.
@@ -89,6 +94,7 @@ impl LocalRuntimeConfig {
             turn_timeout: Duration::from_secs(120),
             turn_idle_timeout: DEFAULT_TURN_IDLE_TIMEOUT,
             turn_max_duration: DEFAULT_TURN_MAX_DURATION,
+            idle_reaper_interval: DEFAULT_IDLE_REAPER_INTERVAL,
             watchdog_backoff: [
                 Duration::from_secs(1),
                 Duration::from_secs(2),
@@ -122,6 +128,9 @@ pub struct LocalRuntimeService {
     knowledge_provider: OnceLock<Arc<dyn RuntimeKnowledgeProvider>>,
     bridge_token_provider: OnceLock<Arc<dyn RuntimeBridgeTokenProvider>>,
     live_event_sink: OnceLock<Arc<dyn LiveEventSink>>,
+    idle_reaper_started: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    idle_policy_override: std::sync::Mutex<Option<(Option<u64>, Option<u64>)>>,
 }
 
 #[derive(Clone)]
@@ -153,6 +162,11 @@ enum LocalSessionCommand {
         end_reason: String,
         park_on_stop: bool,
         reply: oneshot::Sender<Result<(), RuntimeError>>,
+    },
+    HibernateIfIdle {
+        idle_for: Duration,
+        retire_reason: Option<RotationReason>,
+        reply: oneshot::Sender<bool>,
     },
 }
 
@@ -275,7 +289,191 @@ impl LocalRuntimeService {
             knowledge_provider: OnceLock::new(),
             bridge_token_provider: OnceLock::new(),
             live_event_sink: OnceLock::new(),
+            idle_reaper_started: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            idle_policy_override: std::sync::Mutex::new(None),
         }
+    }
+
+    fn effective_policy_for_agent(
+        &self,
+        agent: &Agent,
+        scope_tag: Option<&str>,
+    ) -> SessionPolicy {
+        #[cfg(test)]
+        {
+            let mut policy = policy_for_agent(agent, scope_tag);
+            if let Some((hibernate_ms, rotate_ms)) = *self
+                .idle_policy_override
+                .lock()
+                .expect("idle_policy_override")
+            {
+                policy.idle_hibernate_after_ms = hibernate_ms;
+                policy.max_idle_before_rotate_ms = rotate_ms;
+            }
+            policy
+        }
+        #[cfg(not(test))]
+        {
+            policy_for_agent(agent, scope_tag)
+        }
+    }
+
+    #[cfg(test)]
+    fn set_idle_policy_override(
+        &self,
+        idle_hibernate_after_ms: Option<u64>,
+        max_idle_before_rotate_ms: Option<u64>,
+    ) {
+        *self
+            .idle_policy_override
+            .lock()
+            .expect("idle_policy_override") =
+            Some((idle_hibernate_after_ms, max_idle_before_rotate_ms));
+    }
+
+    /// Scans live in-memory sessions and hibernates or retires idle sessions
+    /// according to their `SessionPolicy` without interrupting active turns.
+    pub async fn reap_idle_sessions_once(&self) {
+        let Some(store) = self.session_store.get().cloned() else {
+            return;
+        };
+        let entries: Vec<(Uuid, LocalSessionHandle)> = {
+            let sessions = self.sessions.lock().await;
+            sessions
+                .iter()
+                .map(|(agent_id, handle)| (*agent_id, handle.clone()))
+                .collect()
+        };
+        for (agent_id, handle) in entries {
+            let start_lock = self.session_lock(agent_id).await;
+            let Ok(_guard) = start_lock.try_lock() else {
+                continue;
+            };
+            let still_registered = {
+                let sessions = self.sessions.lock().await;
+                sessions
+                    .get(&agent_id)
+                    .is_some_and(|current| current.command_tx.same_channel(&handle.command_tx))
+            };
+            if !still_registered {
+                continue;
+            }
+            if handle.command_tx.is_closed() {
+                let mut sessions = self.sessions.lock().await;
+                if sessions
+                    .get(&agent_id)
+                    .is_some_and(|current| current.command_tx.same_channel(&handle.command_tx))
+                {
+                    sessions.remove(&agent_id);
+                }
+                continue;
+            }
+            {
+                let status = handle.status.read().await;
+                if !status.running || status.active_turn || status.recovering {
+                    continue;
+                }
+            }
+            let Ok(Some(agent)) = store.get_agent(agent_id).await else {
+                continue;
+            };
+            let binding = match store.get_session_binding(agent_id, &handle.scope_key).await {
+                Ok(binding) => binding,
+                Err(error) => {
+                    tracing::warn!(
+                        %agent_id,
+                        scope_key = %handle.scope_key,
+                        %error,
+                        "idle reaper failed to load session binding"
+                    );
+                    continue;
+                }
+            };
+            let scope_tag = binding
+                .as_ref()
+                .and_then(|b| b.last_scope_tag.clone())
+                .or_else(|| {
+                    handle
+                        .scope_key
+                        .strip_prefix("work:")
+                        .filter(|tag| *tag != "default")
+                        .map(str::to_owned)
+                });
+            let policy = self.effective_policy_for_agent(&agent, scope_tag.as_deref());
+            let config_digest = agent_config_digest(&self.config, &agent);
+            let snapshot = build_health_snapshot(
+                binding.as_ref(),
+                &config_digest,
+                scope_tag.as_deref(),
+                chrono::Utc::now(),
+            );
+            let decision = evaluate_session_lifecycle(
+                &snapshot,
+                &policy,
+                SessionLifecycleEvent::IdleTick,
+            );
+            let (idle_for, retire_reason) = match decision {
+                SessionLifecycleDecision::KeepLive => continue,
+                SessionLifecycleDecision::HibernateProcess => (
+                    Duration::from_millis(policy.idle_hibernate_after_ms.unwrap_or(0)),
+                    None,
+                ),
+                SessionLifecycleDecision::RotateFresh { reason } => (Duration::ZERO, Some(reason)),
+            };
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if handle
+                .command_tx
+                .send(LocalSessionCommand::HibernateIfIdle {
+                    idle_for,
+                    retire_reason,
+                    reply: reply_tx,
+                })
+                .await
+                .is_err()
+            {
+                let mut sessions = self.sessions.lock().await;
+                if sessions
+                    .get(&agent_id)
+                    .is_some_and(|current| current.command_tx.same_channel(&handle.command_tx))
+                {
+                    sessions.remove(&agent_id);
+                }
+                continue;
+            }
+            let reaped = matches!(
+                tokio::time::timeout(Duration::from_secs(10), reply_rx).await,
+                Ok(Ok(true))
+            );
+            if reaped {
+                let mut sessions = self.sessions.lock().await;
+                if sessions
+                    .get(&agent_id)
+                    .is_some_and(|current| current.command_tx.same_channel(&handle.command_tx))
+                {
+                    sessions.remove(&agent_id);
+                }
+            }
+        }
+    }
+
+    /// Spawns a background task that calls [`Self::reap_idle_sessions_once`]
+    /// on `interval`, stopping automatically once the service is dropped.
+    pub fn spawn_idle_reaper(self: &Arc<Self>, interval: Duration) -> tokio::task::JoinHandle<()> {
+        let interval = interval.max(Duration::from_millis(10));
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                let Some(service) = weak.upgrade() else {
+                    break;
+                };
+                service.reap_idle_sessions_once().await;
+            }
+        })
     }
 
     async fn spawn_session(
@@ -478,7 +676,7 @@ impl LocalRuntimeService {
         let _guard = start_lock.lock().await;
 
         let (scope_key, scope_tag) = scope_key_and_tag(agent, options);
-        let policy = policy_for_agent(agent, scope_tag.as_deref());
+        let policy = self.effective_policy_for_agent(agent, scope_tag.as_deref());
         let config_digest = agent_config_digest(&self.config, agent);
 
         let mut live_handle = self.live_session(agent.id).await;
@@ -1032,6 +1230,15 @@ impl RuntimeService for LocalRuntimeService {
 
     fn set_session_store(&self, store: Store) {
         let _ = self.session_store.set(store);
+    }
+
+    fn start_idle_reaper(self: Arc<Self>) {
+        if !self
+            .idle_reaper_started
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            drop(self.spawn_idle_reaper(self.config.idle_reaper_interval));
+        }
     }
 
     async fn list(&self) -> Vec<RuntimeInfo> {
@@ -1959,6 +2166,10 @@ fn reject_command_during_recovery(command: Option<LocalSessionCommand>) -> bool 
             let _ = reply.send(Ok(()));
             true
         }
+        Some(LocalSessionCommand::HibernateIfIdle { reply, .. }) => {
+            let _ = reply.send(false);
+            false
+        }
         None => true,
     }
 }
@@ -2147,6 +2358,7 @@ async fn run_local_session(
     let mut event_rx_live = true;
     let mut quota_recovery: Option<QuotaRecovery> = None;
     let mut totals = SessionTotals::default();
+    let mut last_activity_at = Instant::now();
     macro_rules! persist_history {
         ($operation:expr) => {
             match $operation.await {
@@ -2200,6 +2412,7 @@ async fn run_local_session(
                                 let _ = accepted.send(());
                             }
                             let now = Instant::now();
+                            last_activity_at = now;
                             active = Some(ActiveReply {
                                 reply: Some(reply),
                                 text: String::new(),
@@ -2241,6 +2454,9 @@ async fn run_local_session(
                     } else {
                         running.turn_cancel().await.map_err(RuntimeError::Delivery)
                     };
+                    if result.is_ok() {
+                        last_activity_at = Instant::now();
+                    }
                     let _ = reply.send(result);
                 }
                 Some(LocalSessionCommand::Steer { input, reply }) => {
@@ -2255,6 +2471,9 @@ async fn run_local_session(
                             }
                         })
                     };
+                    if result.is_ok() {
+                        last_activity_at = Instant::now();
+                    }
                     let _ = reply.send(result);
                 }
                 Some(LocalSessionCommand::Fork { reply }) => {
@@ -2285,6 +2504,7 @@ async fn run_local_session(
                         totals = SessionTotals::default();
                         persist_history!(record_session_start(&history_sink, &agent, &running));
                         status.write().await.session_id.clone_from(session_id);
+                        last_activity_at = Instant::now();
                     }
                     let _ = reply.send(result);
                 }
@@ -2344,6 +2564,46 @@ async fn run_local_session(
                     let _ = reply.send(Ok(()));
                     break;
                 }
+                Some(LocalSessionCommand::HibernateIfIdle {
+                    idle_for,
+                    retire_reason,
+                    reply,
+                }) => {
+                    if active.is_some()
+                        || quota_recovery.is_some()
+                        || last_activity_at.elapsed() < idle_for
+                    {
+                        let _ = reply.send(false);
+                        continue;
+                    }
+                    let end_reason = retire_reason.map_or("idle_hibernate", RotationReason::as_str);
+                    if let Some(store) = session_store.as_ref() {
+                        if let Some(reason) = retire_reason {
+                            let _ = store
+                                .retire_session_binding(agent.id, &scope_key, reason.as_str())
+                                .await;
+                        } else {
+                            let _ = store.park_session_binding(agent.id, &scope_key).await;
+                        }
+                    }
+                    persist_history!(record_session_end(
+                        &history_sink,
+                        &agent,
+                        &running,
+                        &totals,
+                        end_reason,
+                    ));
+                    let stop_result = running.stop(false).await;
+                    let _ = cocli_pidfile::remove_agent_pidfile(&agent.id.to_string());
+                    {
+                        let mut state = status.write().await;
+                        state.running = false;
+                        state.active_turn = false;
+                    }
+                    let _ = reply.send(true);
+                    stop_result.map_err(RuntimeError::Delivery)?;
+                    break;
+                }
                 None => {
                     let had_active_turn = active.is_some();
                     if let Some(turn) = active.as_mut() {
@@ -2390,7 +2650,11 @@ async fn run_local_session(
                     break;
                 }
             },
-            event = running.state.event_rx.recv(), if event_rx_live => match note_turn_activity(&mut active, event) {
+            event = running.state.event_rx.recv(), if event_rx_live => {
+                if event.is_some() {
+                    last_activity_at = Instant::now();
+                }
+                match note_turn_activity(&mut active, event) {
                 Some(DriverEvent::SessionStarted { session_id }) => {
                     running.state.session_id.clone_from(&session_id);
                     status.write().await.session_id = session_id.clone();
@@ -2738,6 +3002,7 @@ async fn run_local_session(
                     }
                     metrics.dec_local_active_turns();
                     status.write().await.active_turn = false;
+                    last_activity_at = Instant::now();
                     if let Some(quota) = quota_recovery.take() {
                         persist_history!(record_session_end(
                             &history_sink,
@@ -2776,6 +3041,7 @@ async fn run_local_session(
                                 *status.write().await =
                                     runtime_status_for_running(&agent, &running);
                                 *started_at.write().await = Instant::now();
+                                last_activity_at = Instant::now();
                                 event_rx_live = true;
                                 continue;
                             }
@@ -2890,6 +3156,7 @@ async fn run_local_session(
                                 *status.write().await =
                                     runtime_status_for_running(&agent, &running);
                                 *started_at.write().await = Instant::now();
+                                last_activity_at = Instant::now();
                                 event_rx_live = true;
                                 continue;
                             }
@@ -2967,12 +3234,14 @@ async fn run_local_session(
                             ));
                             *status.write().await = runtime_status_for_running(&agent, &running);
                             *started_at.write().await = Instant::now();
+                            last_activity_at = Instant::now();
                             event_rx_live = true;
                             continue;
                         }
                         None => break,
                     }
                 }
+            }
             },
             _ = tokio::time::sleep_until(deadline), if deadline_live => {
                 metrics.inc_local_turn_timed_out();
@@ -3706,6 +3975,7 @@ done"#,
                 turn_timeout: Duration::from_secs(5),
                 turn_idle_timeout,
                 turn_max_duration,
+                idle_reaper_interval: DEFAULT_IDLE_REAPER_INTERVAL,
                 watchdog_backoff: [Duration::from_millis(1); 5],
                 recovery_backoff: [Duration::from_millis(1); 5],
             },
@@ -4447,6 +4717,7 @@ done"#,
                 turn_timeout: Duration::from_secs(2),
                 turn_idle_timeout: Duration::from_secs(2),
                 turn_max_duration: Duration::from_secs(2),
+                idle_reaper_interval: DEFAULT_IDLE_REAPER_INTERVAL,
                 watchdog_backoff: [Duration::from_millis(1); 5],
                 recovery_backoff: [Duration::from_millis(1); 5],
             },
@@ -4561,6 +4832,7 @@ done"#,
                 turn_timeout: Duration::from_secs(2),
                 turn_idle_timeout: Duration::from_secs(2),
                 turn_max_duration: Duration::from_secs(2),
+                idle_reaper_interval: DEFAULT_IDLE_REAPER_INTERVAL,
                 watchdog_backoff: [Duration::from_millis(1); 5],
                 recovery_backoff: [Duration::from_millis(1); 5],
             },
@@ -4634,6 +4906,7 @@ done"#,
             turn_timeout: Duration::from_secs(2),
             turn_idle_timeout: Duration::from_secs(2),
             turn_max_duration: Duration::from_secs(2),
+            idle_reaper_interval: DEFAULT_IDLE_REAPER_INTERVAL,
             watchdog_backoff: [Duration::from_millis(1); 5],
             recovery_backoff: [Duration::from_millis(1); 5],
         };
@@ -4709,6 +4982,7 @@ done"#,
                 turn_timeout: Duration::from_secs(2),
                 turn_idle_timeout: Duration::from_secs(2),
                 turn_max_duration: Duration::from_secs(2),
+                idle_reaper_interval: DEFAULT_IDLE_REAPER_INTERVAL,
                 watchdog_backoff: [Duration::from_millis(1); 5],
                 recovery_backoff: [Duration::from_millis(1); 5],
             },
@@ -4779,6 +5053,7 @@ done"#,
                 turn_timeout: Duration::from_secs(2),
                 turn_idle_timeout: Duration::from_secs(2),
                 turn_max_duration: Duration::from_secs(2),
+                idle_reaper_interval: DEFAULT_IDLE_REAPER_INTERVAL,
                 watchdog_backoff: [Duration::from_millis(1); 5],
                 recovery_backoff: [Duration::from_millis(1); 5],
             },
@@ -4818,6 +5093,7 @@ done"#,
                 turn_timeout: Duration::from_secs(2),
                 turn_idle_timeout: Duration::from_secs(2),
                 turn_max_duration: Duration::from_secs(2),
+                idle_reaper_interval: DEFAULT_IDLE_REAPER_INTERVAL,
                 watchdog_backoff: [Duration::from_millis(1); 5],
                 recovery_backoff: [Duration::from_millis(1); 5],
             },
@@ -4889,6 +5165,7 @@ done"#,
                 turn_timeout: Duration::from_secs(2),
                 turn_idle_timeout: Duration::from_secs(2),
                 turn_max_duration: Duration::from_secs(2),
+                idle_reaper_interval: DEFAULT_IDLE_REAPER_INTERVAL,
                 watchdog_backoff: [Duration::from_millis(1); 5],
                 recovery_backoff: [Duration::from_millis(1); 5],
             },
@@ -4950,6 +5227,7 @@ done"#,
                 turn_timeout: Duration::from_secs(2),
                 turn_idle_timeout: Duration::from_secs(2),
                 turn_max_duration: Duration::from_secs(2),
+                idle_reaper_interval: DEFAULT_IDLE_REAPER_INTERVAL,
                 watchdog_backoff: [Duration::from_millis(1); 5],
                 recovery_backoff: [Duration::from_millis(1); 5],
             },
@@ -5010,6 +5288,7 @@ done"#,
                 turn_timeout: Duration::from_secs(2),
                 turn_idle_timeout: Duration::from_secs(2),
                 turn_max_duration: Duration::from_secs(2),
+                idle_reaper_interval: DEFAULT_IDLE_REAPER_INTERVAL,
                 watchdog_backoff: [Duration::from_millis(1); 5],
                 recovery_backoff: [Duration::from_millis(1); 5],
             },
@@ -5072,6 +5351,7 @@ done"#,
                 turn_timeout: Duration::from_secs(2),
                 turn_idle_timeout: Duration::from_secs(2),
                 turn_max_duration: Duration::from_secs(2),
+                idle_reaper_interval: DEFAULT_IDLE_REAPER_INTERVAL,
                 watchdog_backoff: [Duration::from_millis(1); 5],
                 recovery_backoff: [Duration::from_millis(1); 5],
             },
@@ -5131,6 +5411,7 @@ done"#,
                 turn_timeout: Duration::from_secs(2),
                 turn_idle_timeout: Duration::from_secs(2),
                 turn_max_duration: Duration::from_secs(2),
+                idle_reaper_interval: DEFAULT_IDLE_REAPER_INTERVAL,
                 watchdog_backoff: [Duration::from_millis(1); 5],
                 recovery_backoff: [Duration::from_millis(1); 5],
             },
@@ -5220,6 +5501,7 @@ done"#,
                 turn_timeout: Duration::from_secs(2),
                 turn_idle_timeout: Duration::from_secs(2),
                 turn_max_duration: Duration::from_secs(2),
+                idle_reaper_interval: DEFAULT_IDLE_REAPER_INTERVAL,
                 watchdog_backoff: [Duration::from_millis(1); 5],
                 recovery_backoff: [Duration::from_millis(1); 5],
             },
@@ -5263,6 +5545,7 @@ done"#,
                 turn_timeout: Duration::from_secs(2),
                 turn_idle_timeout: Duration::from_secs(2),
                 turn_max_duration: Duration::from_secs(2),
+                idle_reaper_interval: DEFAULT_IDLE_REAPER_INTERVAL,
                 watchdog_backoff: [Duration::from_millis(1); 5],
                 recovery_backoff: [Duration::from_millis(1); 5],
             },
@@ -5308,6 +5591,7 @@ done"#,
                 turn_timeout: Duration::from_secs(2),
                 turn_idle_timeout: Duration::from_secs(2),
                 turn_max_duration: Duration::from_secs(2),
+                idle_reaper_interval: DEFAULT_IDLE_REAPER_INTERVAL,
                 watchdog_backoff: [Duration::from_millis(1); 5],
                 recovery_backoff: [Duration::from_millis(1); 5],
             },
@@ -5362,6 +5646,7 @@ done"#,
                 turn_timeout: Duration::from_secs(2),
                 turn_idle_timeout: Duration::from_secs(2),
                 turn_max_duration: Duration::from_secs(2),
+                idle_reaper_interval: DEFAULT_IDLE_REAPER_INTERVAL,
                 watchdog_backoff: [Duration::from_millis(1); 5],
                 recovery_backoff: [Duration::from_millis(1); 5],
             },
@@ -5501,7 +5786,7 @@ done"#,
 
             let session_id = resume.unwrap_or_else(|| format!("sess-{spawn_idx}"));
             let script = format!(
-                "printf 'session:%s\\n' '{session_id}'; while IFS= read -r line; do printf 'text:%s\\n' \"$line\"; printf 'turn\\n'; done"
+                "printf 'session:%s\\n' '{session_id}'; while IFS= read -r line; do case \"$line\" in *slow\\ turn*) sleep 0.25 ;; esac; printf 'text:%s\\n' \"$line\"; printf 'turn\\n'; done"
             );
             Command::new("/bin/sh")
                 .arg("-c")
@@ -5619,6 +5904,7 @@ done"#,
                 turn_timeout: Duration::from_secs(2),
                 turn_idle_timeout: Duration::from_secs(2),
                 turn_max_duration: Duration::from_secs(2),
+                idle_reaper_interval: DEFAULT_IDLE_REAPER_INTERVAL,
                 watchdog_backoff: [Duration::from_millis(1); 5],
                 recovery_backoff: [Duration::from_millis(1); 5],
             },
@@ -5693,6 +5979,7 @@ done"#,
             turn_timeout: Duration::from_secs(2),
             turn_idle_timeout: Duration::from_secs(2),
             turn_max_duration: Duration::from_secs(2),
+            idle_reaper_interval: DEFAULT_IDLE_REAPER_INTERVAL,
             watchdog_backoff: [Duration::from_millis(1); 5],
             recovery_backoff: [Duration::from_millis(1); 5],
         };
@@ -5799,6 +6086,7 @@ done"#,
                 turn_timeout: Duration::from_secs(2),
                 turn_idle_timeout: Duration::from_secs(2),
                 turn_max_duration: Duration::from_secs(2),
+                idle_reaper_interval: DEFAULT_IDLE_REAPER_INTERVAL,
                 watchdog_backoff: [Duration::from_millis(1); 5],
                 recovery_backoff: [Duration::from_millis(1); 5],
             },
@@ -5883,6 +6171,7 @@ done"#,
                 turn_timeout: Duration::from_secs(2),
                 turn_idle_timeout: Duration::from_secs(2),
                 turn_max_duration: Duration::from_secs(2),
+                idle_reaper_interval: DEFAULT_IDLE_REAPER_INTERVAL,
                 watchdog_backoff: [Duration::from_millis(1); 5],
                 recovery_backoff: [Duration::from_millis(1); 5],
             },
@@ -6030,5 +6319,314 @@ done"#,
             .expect("r5");
         assert!(r5.contains("<session_handoff mode=\"work_recap\" reason=\"tainted\">"));
         assert!(r5.contains("alpha 1 finished"));
+    }
+
+    #[tokio::test]
+    async fn idle_reaper_hibernates_idle_session_parks_binding_and_resumes_same_session() {
+        let temp = tempdir().expect("temp directory");
+        let _pid_guard = TestPidDirGuard::new(&temp.path().join("pids"));
+        let store = cocli_store::Store::in_memory().await.expect("store");
+        let channel = store.create_channel("chat").await.expect("channel");
+        let agent = store
+            .create_agent(
+                channel.id,
+                "assistant",
+                "lifecycle",
+                None,
+                cocli_store::AgentStatus::Running,
+            )
+            .await
+            .expect("agent");
+
+        let spawn_count = Arc::new(AtomicUsize::new(0));
+        let seen_resumes = Arc::new(StdMutex::new(Vec::new()));
+        let mut registry = RuntimeRegistry::new();
+        registry.register(Arc::new(LifecycleTestDriver {
+            name: "lifecycle",
+            spawn_count: Arc::clone(&spawn_count),
+            fork_count: Arc::new(AtomicUsize::new(0)),
+            seen_resumes: Arc::clone(&seen_resumes),
+            seen_inputs: Arc::new(StdMutex::new(Vec::new())),
+            reject_resumes: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            include_cache_tokens: false,
+            fail_next_turn: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }));
+
+        let service = LocalRuntimeService::from_catalog(
+            registry,
+            RuntimeCatalog::default(),
+            LocalRuntimeConfig {
+                workspace_root: temp.path().join("workspaces"),
+                server_url: "http://127.0.0.1:8090".to_owned(),
+                auth_token: String::new(),
+                turn_timeout: Duration::from_secs(2),
+                turn_idle_timeout: Duration::from_secs(2),
+                turn_max_duration: Duration::from_secs(2),
+                idle_reaper_interval: DEFAULT_IDLE_REAPER_INTERVAL,
+                watchdog_backoff: [Duration::from_millis(1); 5],
+                recovery_backoff: [Duration::from_millis(1); 5],
+            },
+        );
+        service.set_session_store(store.clone());
+        service.set_history_sink(Arc::new(cocli_api::SqliteRuntimeHistorySink::new(
+            store.clone(),
+        )));
+        service.set_idle_policy_override(Some(40), Some(60_000));
+
+        let m1 = store
+            .append_message(channel.id, None, cocli_store::MessageRole::User, "hello")
+            .await
+            .expect("m1");
+        let r1 = service.reply(&agent, &m1).await.expect("r1");
+        assert!(r1.contains("hello"));
+        assert!(
+            cocli_pidfile::read_agent_pidfile(&agent.id.to_string())
+                .expect("read pid")
+                .is_some(),
+            "pidfile should exist while session is live"
+        );
+
+        // Before idle_hibernate_after_ms elapses, reaper keeps session live.
+        service.reap_idle_sessions_once().await;
+        assert!(service.sessions.lock().await.contains_key(&agent.id));
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        service.reap_idle_sessions_once().await;
+
+        assert!(
+            !service.sessions.lock().await.contains_key(&agent.id),
+            "hibernated session handle should be removed from memory map"
+        );
+        assert!(
+            !service.status(&agent).await.expect("status").running,
+            "hibernated session should no longer be running"
+        );
+        assert!(
+            cocli_pidfile::read_agent_pidfile(&agent.id.to_string())
+                .expect("read pid")
+                .is_none(),
+            "pidfile should be cleaned up on hibernate"
+        );
+
+        let binding = store
+            .get_session_binding(agent.id, "chat")
+            .await
+            .expect("binding")
+            .expect("exists");
+        assert_eq!(binding.status, cocli_store::SessionBindingStatus::Parked);
+        assert_eq!(binding.cli_session_id.as_deref(), Some("sess-1"));
+
+        let sessions = store
+            .list_agent_sessions(agent.id, 10, None)
+            .await
+            .expect("sessions");
+        assert_eq!(
+            sessions.first().and_then(|s| s.end_reason.as_deref()),
+            Some("idle_hibernate")
+        );
+
+        let m2 = store
+            .append_message(channel.id, None, cocli_store::MessageRole::User, "after wake")
+            .await
+            .expect("m2");
+        let r2 = service.reply(&agent, &m2).await.expect("r2");
+        assert!(r2.contains("after wake"));
+        assert!(!r2.contains("<session_handoff"));
+        assert_eq!(
+            seen_resumes.lock().expect("resumes").as_slice(),
+            [None, Some("sess-1".to_owned())]
+        );
+    }
+
+    #[tokio::test]
+    async fn idle_reaper_retires_expired_session_and_cold_starts_with_handoff() {
+        let temp = tempdir().expect("temp directory");
+        let _pid_guard = TestPidDirGuard::new(&temp.path().join("pids"));
+        let store = cocli_store::Store::in_memory().await.expect("store");
+        let channel = store.create_channel("chat").await.expect("channel");
+        let agent = store
+            .create_agent(
+                channel.id,
+                "assistant",
+                "lifecycle",
+                None,
+                cocli_store::AgentStatus::Running,
+            )
+            .await
+            .expect("agent");
+
+        let spawn_count = Arc::new(AtomicUsize::new(0));
+        let seen_resumes = Arc::new(StdMutex::new(Vec::new()));
+        let mut registry = RuntimeRegistry::new();
+        registry.register(Arc::new(LifecycleTestDriver {
+            name: "lifecycle",
+            spawn_count: Arc::clone(&spawn_count),
+            fork_count: Arc::new(AtomicUsize::new(0)),
+            seen_resumes: Arc::clone(&seen_resumes),
+            seen_inputs: Arc::new(StdMutex::new(Vec::new())),
+            reject_resumes: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            include_cache_tokens: false,
+            fail_next_turn: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }));
+
+        let service = LocalRuntimeService::from_catalog(
+            registry,
+            RuntimeCatalog::default(),
+            LocalRuntimeConfig {
+                workspace_root: temp.path().join("workspaces"),
+                server_url: "http://127.0.0.1:8090".to_owned(),
+                auth_token: String::new(),
+                turn_timeout: Duration::from_secs(2),
+                turn_idle_timeout: Duration::from_secs(2),
+                turn_max_duration: Duration::from_secs(2),
+                idle_reaper_interval: DEFAULT_IDLE_REAPER_INTERVAL,
+                watchdog_backoff: [Duration::from_millis(1); 5],
+                recovery_backoff: [Duration::from_millis(1); 5],
+            },
+        );
+        service.set_session_store(store.clone());
+        service.set_history_sink(Arc::new(cocli_api::SqliteRuntimeHistorySink::new(
+            store.clone(),
+        )));
+        service.set_idle_policy_override(Some(20), Some(60));
+
+        let m1 = store
+            .append_message(channel.id, None, cocli_store::MessageRole::User, "first turn")
+            .await
+            .expect("m1");
+        service.reply(&agent, &m1).await.expect("r1");
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        service.reap_idle_sessions_once().await;
+
+        assert!(!service.sessions.lock().await.contains_key(&agent.id));
+        assert!(!service.status(&agent).await.expect("status").running);
+        assert!(
+            cocli_pidfile::read_agent_pidfile(&agent.id.to_string())
+                .expect("read pid")
+                .is_none()
+        );
+
+        let binding = store
+            .get_session_binding(agent.id, "chat")
+            .await
+            .expect("binding")
+            .expect("exists");
+        assert_eq!(binding.status, cocli_store::SessionBindingStatus::Retired);
+        assert_eq!(
+            binding.pending_rotate_reason.as_deref(),
+            Some("idle_expired")
+        );
+
+        let m2 = store
+            .append_message(channel.id, None, cocli_store::MessageRole::User, "second turn")
+            .await
+            .expect("m2");
+        let r2 = service.reply(&agent, &m2).await.expect("r2");
+        assert_eq!(spawn_count.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            seen_resumes.lock().expect("resumes").as_slice(),
+            [None, None]
+        );
+        assert!(
+            r2.contains("<session_handoff mode=\"conversation_resume\" reason=\"idle_expired\">")
+        );
+    }
+
+    #[tokio::test]
+    async fn idle_reaper_never_interrupts_active_turn() {
+        let temp = tempdir().expect("temp directory");
+        let _pid_guard = TestPidDirGuard::new(&temp.path().join("pids"));
+        let store = cocli_store::Store::in_memory().await.expect("store");
+        let channel = store.create_channel("chat").await.expect("channel");
+        let agent = store
+            .create_agent(
+                channel.id,
+                "assistant",
+                "lifecycle",
+                None,
+                cocli_store::AgentStatus::Running,
+            )
+            .await
+            .expect("agent");
+
+        let mut registry = RuntimeRegistry::new();
+        registry.register(Arc::new(LifecycleTestDriver {
+            name: "lifecycle",
+            spawn_count: Arc::new(AtomicUsize::new(0)),
+            fork_count: Arc::new(AtomicUsize::new(0)),
+            seen_resumes: Arc::new(StdMutex::new(Vec::new())),
+            seen_inputs: Arc::new(StdMutex::new(Vec::new())),
+            reject_resumes: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            include_cache_tokens: false,
+            fail_next_turn: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }));
+
+        let service = Arc::new(LocalRuntimeService::from_catalog(
+            registry,
+            RuntimeCatalog::default(),
+            LocalRuntimeConfig {
+                workspace_root: temp.path().join("workspaces"),
+                server_url: "http://127.0.0.1:8090".to_owned(),
+                auth_token: String::new(),
+                turn_timeout: Duration::from_secs(2),
+                turn_idle_timeout: Duration::from_secs(2),
+                turn_max_duration: Duration::from_secs(2),
+                idle_reaper_interval: DEFAULT_IDLE_REAPER_INTERVAL,
+                watchdog_backoff: [Duration::from_millis(1); 5],
+                recovery_backoff: [Duration::from_millis(1); 5],
+            },
+        ));
+        service.set_session_store(store.clone());
+        service.set_idle_policy_override(Some(10), Some(30));
+
+        let m1 = store
+            .append_message(channel.id, None, cocli_store::MessageRole::User, "slow turn")
+            .await
+            .expect("m1");
+        let (accepted_tx, accepted_rx) = oneshot::channel();
+        let svc_task = Arc::clone(&service);
+        let agent_task = agent.clone();
+        let reply_task = tokio::spawn(async move {
+            svc_task
+                .reply_tracked(&agent_task, &m1, accepted_tx)
+                .await
+        });
+
+        accepted_rx.await.expect("turn accepted");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        service.reap_idle_sessions_once().await;
+
+        // Even if HibernateIfIdle is sent directly during an active turn, the
+        // session task itself refuses to abort the turn.
+        let handle = service
+            .sessions
+            .lock()
+            .await
+            .get(&agent.id)
+            .cloned()
+            .expect("session handle must still exist");
+        let (tx, rx) = oneshot::channel();
+        handle
+            .command_tx
+            .send(LocalSessionCommand::HibernateIfIdle {
+                idle_for: Duration::ZERO,
+                retire_reason: None,
+                reply: tx,
+            })
+            .await
+            .expect("send HibernateIfIdle");
+        assert!(
+            !rx.await.expect("reply"),
+            "HibernateIfIdle must refuse while turn is active"
+        );
+        assert!(service.status(&agent).await.expect("status").active_turn);
+
+        let reply = reply_task
+            .await
+            .expect("join reply")
+            .expect("active turn must complete cleanly");
+        assert!(reply.contains("slow turn"));
     }
 }

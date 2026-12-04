@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
+use cocli_driver_core::session::{classify_common_session_error, SessionErrorClass};
 use cocli_driver_core::subtraits::{ExitCodeClassifier, ProcessFactory};
 use cocli_driver_core::types::{DriverAgentConfig, ExitCodeClass, MessageMode, SpawnConfig};
 use cocli_driver_core::{Driver, DriverError, DriverEvent};
@@ -153,7 +154,47 @@ macro_rules! impl_grok_driver_caps {
         fn as_exit_code_classifier(&self) -> Option<&dyn ExitCodeClassifier> {
             Some(self)
         }
+
+        fn classify_session_error(&self, message: &str) -> Option<SessionErrorClass> {
+            classify_grok_session_error(message)
+        }
     };
+}
+
+fn classify_grok_session_error(message: &str) -> Option<SessionErrorClass> {
+    let lower = message.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+
+    if lower.contains("model_switch_incompatible_agent")
+        || lower.contains("model_switch_incompatible")
+        || lower.contains("incompatible_agent")
+        || lower.contains("incompatible agent")
+        || (lower.contains("model_switch") && lower.contains("requires agent"))
+    {
+        return Some(SessionErrorClass::IncompatibleModelOrAgent);
+    }
+
+    if lower.contains("session not found")
+        || lower.contains("invalid session")
+        || lower.contains("session does not exist")
+    {
+        return Some(SessionErrorClass::InvalidOrExpiredSession);
+    }
+
+    if lower.contains("context length") || lower.contains("token limit") {
+        return Some(SessionErrorClass::ContextOverflow);
+    }
+
+    if lower.contains("rate limit")
+        || lower.contains("quota")
+        || lower.contains("exhausted your capacity")
+    {
+        return Some(SessionErrorClass::RateLimitOrQuota);
+    }
+
+    classify_common_session_error(message)
 }
 
 #[async_trait]
@@ -271,5 +312,54 @@ impl ExitCodeClassifier for GrokProcessDriver {
     fn classify_exit_code(&self, code: i32) -> ExitCodeClass {
         let last = self.last_error_class.lock().ok().and_then(|g| *g);
         classify_grok_exit_code(code, last)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grok_classify_session_error_recognizes_grok_and_common_errors() {
+        let drv = GrokDriver::new(PathBuf::from("grok"));
+        let proc_drv = GrokProcessDriver::new(
+            PathBuf::from("grok"),
+            PathBuf::from("."),
+            "grok-code-fast-1".to_owned(),
+        );
+        for d in [&drv as &dyn Driver, &proc_drv as &dyn Driver] {
+            assert_eq!(
+                d.classify_session_error(
+                    "MODEL_SWITCH_INCOMPATIBLE_AGENT: model requires incompatible agent"
+                ),
+                Some(SessionErrorClass::IncompatibleModelOrAgent)
+            );
+            assert_eq!(
+                d.classify_session_error("Session not found or invalid session id"),
+                Some(SessionErrorClass::InvalidOrExpiredSession)
+            );
+            assert_eq!(
+                d.classify_session_error("Exceeded model context length / token limit"),
+                Some(SessionErrorClass::ContextOverflow)
+            );
+            assert_eq!(
+                d.classify_session_error("API rate limit and quota exceeded"),
+                Some(SessionErrorClass::RateLimitOrQuota)
+            );
+            assert_eq!(d.classify_session_error("normal output"), None);
+        }
+    }
+
+    #[test]
+    fn grok_classify_session_error_falls_back_to_common_rules() {
+        let drv = GrokDriver::new(PathBuf::from("grok"));
+        assert_eq!(
+            drv.classify_session_error("HTTP 429 Too Many Requests"),
+            Some(SessionErrorClass::RateLimitOrQuota)
+        );
+        assert_eq!(
+            drv.classify_session_error("Could not resume previous conversation"),
+            Some(SessionErrorClass::InvalidOrExpiredSession)
+        );
     }
 }

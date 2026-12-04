@@ -11,6 +11,7 @@
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
+use cocli_driver_core::session::{classify_common_session_error, SessionErrorClass};
 use cocli_driver_core::types::{
     BusyDeliveryMode, DriverAgentConfig, EnvPropagation, MessageMode, SkillCompatibility,
     SpawnConfig,
@@ -174,5 +175,66 @@ impl Driver for ChatrsDriver {
 
     fn is_turn_exit(&self) -> bool {
         false
+    }
+
+    fn classify_session_error(&self, message: &str) -> Option<SessionErrorClass> {
+        let lower = message.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            return None;
+        }
+
+        if lower.contains("session not found") {
+            return Some(SessionErrorClass::InvalidOrExpiredSession);
+        }
+
+        if lower.contains("model not found") {
+            return Some(SessionErrorClass::IncompatibleModelOrAgent);
+        }
+
+        if lower.contains("context limit") {
+            return Some(SessionErrorClass::ContextOverflow);
+        }
+
+        if lower.contains("rate limit") || lower.contains("quota") {
+            return Some(SessionErrorClass::RateLimitOrQuota);
+        }
+
+        classify_common_session_error(message)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chatrs_classify_session_error_recognizes_chatrs_and_common_errors() {
+        let drv = ChatrsDriver::new(PathBuf::from("chatrs"), PathBuf::from("bridge"));
+        assert_eq!(
+            drv.classify_session_error("Session not found: ch-1"),
+            Some(SessionErrorClass::InvalidOrExpiredSession)
+        );
+        assert_eq!(
+            drv.classify_session_error("Model not found in profile"),
+            Some(SessionErrorClass::IncompatibleModelOrAgent)
+        );
+        assert_eq!(
+            drv.classify_session_error("Context limit exceeded"),
+            Some(SessionErrorClass::ContextOverflow)
+        );
+        assert_eq!(
+            drv.classify_session_error("Rate limit / quota hit"),
+            Some(SessionErrorClass::RateLimitOrQuota)
+        );
+        assert_eq!(drv.classify_session_error("normal output"), None);
+    }
+
+    #[test]
+    fn chatrs_classify_session_error_falls_back_to_common() {
+        let drv = ChatrsDriver::new(PathBuf::from("chatrs"), PathBuf::from("bridge"));
+        assert_eq!(
+            drv.classify_session_error("HTTP 429 Too Many Requests"),
+            Some(SessionErrorClass::RateLimitOrQuota)
+        );
     }
 }

@@ -931,6 +931,10 @@ pub trait RuntimeService: Send + Sync {
     /// Installs the best-effort live execution event sink.
     fn set_live_event_sink(&self, _sink: Arc<dyn LiveEventSink>) {}
 
+    /// Starts background maintenance tasks owned by the runtime (such as idle
+    /// session hibernation). Default is a no-op for stateless or mock runtimes.
+    fn start_idle_reaper(self: Arc<Self>) {}
+
     /// Returns the current runtime catalog.
     async fn list(&self) -> Vec<RuntimeInfo>;
 

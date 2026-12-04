@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use cocli_driver_core::session::{classify_common_session_error, SessionErrorClass};
 use cocli_driver_core::subtraits::{
     ExitCodeClassifier, ProcessFactory, ProcessInitializer, StdinBinder, TurnInterruptor,
 };
@@ -123,6 +124,10 @@ impl Driver for KimiDriver {
 
     fn as_process_factory(&self) -> Option<&dyn ProcessFactory> {
         Some(self)
+    }
+
+    fn classify_session_error(&self, message: &str) -> Option<SessionErrorClass> {
+        classify_kimi_session_error(message)
     }
 }
 
@@ -307,6 +312,35 @@ impl Driver for KimiProcessDriver {
     fn as_turn_interruptor(&self) -> Option<&dyn TurnInterruptor> {
         Some(self)
     }
+
+    fn classify_session_error(&self, message: &str) -> Option<SessionErrorClass> {
+        classify_kimi_session_error(message)
+    }
+}
+
+fn classify_kimi_session_error(message: &str) -> Option<SessionErrorClass> {
+    let lower = message.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+
+    if lower.contains("session not found") {
+        return Some(SessionErrorClass::InvalidOrExpiredSession);
+    }
+
+    if lower.contains("unsupported model") {
+        return Some(SessionErrorClass::IncompatibleModelOrAgent);
+    }
+
+    if lower.contains("context limit") {
+        return Some(SessionErrorClass::ContextOverflow);
+    }
+
+    if lower.contains("rate limit") || lower.contains("quota") {
+        return Some(SessionErrorClass::RateLimitOrQuota);
+    }
+
+    classify_common_session_error(message)
 }
 
 impl ProcessInitializer for KimiProcessDriver {
@@ -366,5 +400,49 @@ impl ExitCodeClassifier for KimiDriver {
             130 => ExitCodeClass::Cancelled,
             _ => ExitCodeClass::Normal,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kimi_classify_session_error_recognizes_kimi_and_common_errors() {
+        let drv = KimiDriver::new(PathBuf::from("kimi"), PathBuf::from("bridge"));
+        let proc_drv = KimiProcessDriver::new(
+            PathBuf::from("kimi"),
+            PathBuf::from("bridge"),
+            "k-1".to_owned(),
+            String::new(),
+        );
+        for d in [&drv as &dyn Driver, &proc_drv as &dyn Driver] {
+            assert_eq!(
+                d.classify_session_error("Session not found: k-1"),
+                Some(SessionErrorClass::InvalidOrExpiredSession)
+            );
+            assert_eq!(
+                d.classify_session_error("Unsupported model requested"),
+                Some(SessionErrorClass::IncompatibleModelOrAgent)
+            );
+            assert_eq!(
+                d.classify_session_error("Exceeded context limit"),
+                Some(SessionErrorClass::ContextOverflow)
+            );
+            assert_eq!(
+                d.classify_session_error("Rate limit / quota reached"),
+                Some(SessionErrorClass::RateLimitOrQuota)
+            );
+            assert_eq!(d.classify_session_error("normal output"), None);
+        }
+    }
+
+    #[test]
+    fn kimi_classify_session_error_falls_back_to_common() {
+        let drv = KimiDriver::new(PathBuf::from("kimi"), PathBuf::from("bridge"));
+        assert_eq!(
+            drv.classify_session_error("Prompt is too long"),
+            Some(SessionErrorClass::ContextOverflow)
+        );
     }
 }

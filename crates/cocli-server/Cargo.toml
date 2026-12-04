@@ -38,7 +38,7 @@ cocli-driver-gemini = { path = "../cocli-driver-gemini" }
 cocli-driver-grok = { path = "../cocli-driver-grok" }
 cocli-driver-kimi = { path = "../cocli-driver-kimi" }
 cocli-driver-opencode = { path = "../cocli-driver-opencode" }
+cocli-pidfile = { path = "../cocli-pidfile" }
 
 [dev-dependencies]
 tempfile = { workspace = true }
-cocli-pidfile = { path = "../cocli-pidfile" }

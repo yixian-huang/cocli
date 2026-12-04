@@ -28,6 +28,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use cocli_driver_core::event::ErrorSeverity;
+use cocli_driver_core::session::{classify_common_session_error, SessionErrorClass};
 use cocli_driver_core::subtraits::{
     ProcessFactory, ProcessInitializer, StdinBinder, TurnInterruptor,
 };
@@ -193,6 +194,10 @@ impl Driver for CodexDriver {
 
     fn is_turn_exit(&self) -> bool {
         false
+    }
+
+    fn classify_session_error(&self, message: &str) -> Option<SessionErrorClass> {
+        classify_codex_session_error(message)
     }
 }
 
@@ -1258,6 +1263,45 @@ impl Driver for CodexProcessDriver {
     fn is_turn_exit(&self) -> bool {
         false
     }
+
+    fn classify_session_error(&self, message: &str) -> Option<SessionErrorClass> {
+        classify_codex_session_error(message)
+    }
+}
+
+fn classify_codex_session_error(message: &str) -> Option<SessionErrorClass> {
+    let lower = message.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+
+    if lower.contains("thread not found")
+        || lower.contains("unknown thread")
+        || lower.contains("thread_not_found")
+        || lower.contains("resume failed")
+    {
+        return Some(SessionErrorClass::InvalidOrExpiredSession);
+    }
+
+    if lower.contains("model_not_supported")
+        || lower.contains("not supported when using codex")
+        || lower.contains("unsupported model")
+    {
+        return Some(SessionErrorClass::IncompatibleModelOrAgent);
+    }
+
+    if lower.contains("context_length_exceeded") || lower.contains("maximum context length") {
+        return Some(SessionErrorClass::ContextOverflow);
+    }
+
+    if lower.contains("usage_limit")
+        || lower.contains("rate_limit")
+        || lower.contains("usagelimitexceeded")
+    {
+        return Some(SessionErrorClass::RateLimitOrQuota);
+    }
+
+    classify_common_session_error(message)
 }
 
 impl ProcessInitializer for CodexProcessDriver {
@@ -1410,5 +1454,55 @@ mod tests {
     fn thread_id_from_result_rejects_blank_values() {
         let result = serde_json::json!({"threadId": "   "});
         assert!(thread_id_from_result(&result).is_none());
+    }
+
+    #[test]
+    fn codex_classify_session_error_recognizes_codex_patterns() {
+        use super::{CodexDriver, CodexProcessDriver};
+        use cocli_driver_core::session::SessionErrorClass;
+        use cocli_driver_core::Driver;
+        use std::path::PathBuf;
+
+        let drv = CodexDriver::new(PathBuf::from("codex"), PathBuf::from("bridge"));
+        let proc_drv = CodexProcessDriver::new(PathBuf::from("codex"), PathBuf::from("bridge"));
+        for d in [&drv as &dyn Driver, &proc_drv as &dyn Driver] {
+            assert_eq!(
+                d.classify_session_error("thread/resume failed: thread_not_found"),
+                Some(SessionErrorClass::InvalidOrExpiredSession)
+            );
+            assert_eq!(
+                d.classify_session_error("Unknown thread id abc"),
+                Some(SessionErrorClass::InvalidOrExpiredSession)
+            );
+            assert_eq!(
+                d.classify_session_error(
+                    "model_not_supported: gpt-4 is not supported when using Codex with a ChatGPT account"
+                ),
+                Some(SessionErrorClass::IncompatibleModelOrAgent)
+            );
+            assert_eq!(
+                d.classify_session_error("context_length_exceeded: maximum context length reached"),
+                Some(SessionErrorClass::ContextOverflow)
+            );
+            assert_eq!(
+                d.classify_session_error("usage_limit reached for workspace"),
+                Some(SessionErrorClass::RateLimitOrQuota)
+            );
+            assert_eq!(d.classify_session_error("ok"), None);
+        }
+    }
+
+    #[test]
+    fn codex_classify_session_error_falls_back_to_common() {
+        use super::CodexDriver;
+        use cocli_driver_core::session::SessionErrorClass;
+        use cocli_driver_core::Driver;
+        use std::path::PathBuf;
+
+        let drv = CodexDriver::new(PathBuf::from("codex"), PathBuf::from("bridge"));
+        assert_eq!(
+            drv.classify_session_error("HTTP 429 insufficient_quota"),
+            Some(SessionErrorClass::RateLimitOrQuota)
+        );
     }
 }

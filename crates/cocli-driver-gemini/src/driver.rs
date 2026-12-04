@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use cocli_driver_core::session::{classify_common_session_error, SessionErrorClass};
 use cocli_driver_core::subtraits::{ExitCodeClassifier, SessionFileGC};
 use cocli_driver_core::types::{
     BusyDeliveryMode, DriverAgentConfig, EnvPropagation, ExitCodeClass, GcStats, MessageMode,
@@ -224,6 +225,40 @@ impl Driver for GeminiDriver {
     fn as_session_file_gc(&self) -> Option<&dyn SessionFileGC> {
         Some(self)
     }
+
+    fn classify_session_error(&self, message: &str) -> Option<SessionErrorClass> {
+        let lower = message.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            return None;
+        }
+
+        if lower.contains("session not found")
+            || lower.contains("chat not found")
+            || lower.contains("invalid session")
+        {
+            return Some(SessionErrorClass::InvalidOrExpiredSession);
+        }
+
+        if lower.contains("model not found") || lower.contains("unsupported model") {
+            return Some(SessionErrorClass::IncompatibleModelOrAgent);
+        }
+
+        if lower.contains("token limit")
+            || lower.contains("context limit")
+            || lower.contains("exceeds the maximum number of tokens")
+        {
+            return Some(SessionErrorClass::ContextOverflow);
+        }
+
+        if lower.contains("resource_exhausted")
+            || lower.contains("quota")
+            || lower.contains("terminalquotaerror")
+        {
+            return Some(SessionErrorClass::RateLimitOrQuota);
+        }
+
+        classify_common_session_error(message)
+    }
 }
 
 /// Detect a gemini-cli quota / 429 stderr line and turn it into a
@@ -385,5 +420,40 @@ mod stderr_quota_tests {
                 "must not classify non-quota line: {l}"
             );
         }
+    }
+
+    #[test]
+    fn gemini_classify_session_error_recognizes_gemini_and_common_errors() {
+        let drv = GeminiDriver::new(PathBuf::from("gemini"), PathBuf::from("bridge"));
+        assert_eq!(
+            drv.classify_session_error("Error: chat not found for session id xyz"),
+            Some(SessionErrorClass::InvalidOrExpiredSession)
+        );
+        assert_eq!(
+            drv.classify_session_error("Requested model not found: gemini-unknown"),
+            Some(SessionErrorClass::IncompatibleModelOrAgent)
+        );
+        assert_eq!(
+            drv.classify_session_error("Input exceeds token limit for context window"),
+            Some(SessionErrorClass::ContextOverflow)
+        );
+        assert_eq!(
+            drv.classify_session_error("RESOURCE_EXHAUSTED: You have exhausted your quota"),
+            Some(SessionErrorClass::RateLimitOrQuota)
+        );
+        assert_eq!(drv.classify_session_error("normal output"), None);
+    }
+
+    #[test]
+    fn gemini_classify_session_error_falls_back_to_common() {
+        let drv = GeminiDriver::new(PathBuf::from("gemini"), PathBuf::from("bridge"));
+        assert_eq!(
+            drv.classify_session_error("Session has expired"),
+            Some(SessionErrorClass::InvalidOrExpiredSession)
+        );
+        assert_eq!(
+            drv.classify_session_error("Too Many Requests"),
+            Some(SessionErrorClass::RateLimitOrQuota)
+        );
     }
 }

@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
+use cocli_driver_core::session::{classify_common_session_error, SessionErrorClass};
 use cocli_driver_core::types::{
     BusyDeliveryMode, DriverAgentConfig, EnvPropagation, MessageMode, NativeSkillProbe,
     SkillCompatibility, SpawnConfig,
@@ -121,5 +122,70 @@ impl Driver for CursorDriver {
         workspace: &Path,
     ) -> Result<Option<NativeSkillProbe>, DriverError> {
         skill_probe::probe_skills(&self.cursor_binary, workspace).await
+    }
+
+    fn classify_session_error(&self, message: &str) -> Option<SessionErrorClass> {
+        let lower = message.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            return None;
+        }
+
+        if lower.contains("session not found") || lower.contains("chat not found") {
+            return Some(SessionErrorClass::InvalidOrExpiredSession);
+        }
+
+        if lower.contains("invalid model") || lower.contains("unsupported model") {
+            return Some(SessionErrorClass::IncompatibleModelOrAgent);
+        }
+
+        if lower.contains("context limit") {
+            return Some(SessionErrorClass::ContextOverflow);
+        }
+
+        if lower.contains("rate limit") || lower.contains("quota") {
+            return Some(SessionErrorClass::RateLimitOrQuota);
+        }
+
+        classify_common_session_error(message)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursor_classify_session_error_recognizes_cursor_and_common_errors() {
+        let drv = CursorDriver::new(PathBuf::from("cursor-agent"), PathBuf::from("bridge"));
+        assert_eq!(
+            drv.classify_session_error("Chat not found: c-123"),
+            Some(SessionErrorClass::InvalidOrExpiredSession)
+        );
+        assert_eq!(
+            drv.classify_session_error("Invalid model selected"),
+            Some(SessionErrorClass::IncompatibleModelOrAgent)
+        );
+        assert_eq!(
+            drv.classify_session_error("Context limit reached for prompt"),
+            Some(SessionErrorClass::ContextOverflow)
+        );
+        assert_eq!(
+            drv.classify_session_error("Rate limit / quota reached"),
+            Some(SessionErrorClass::RateLimitOrQuota)
+        );
+        assert_eq!(drv.classify_session_error("normal output"), None);
+    }
+
+    #[test]
+    fn cursor_classify_session_error_falls_back_to_common() {
+        let drv = CursorDriver::new(PathBuf::from("cursor-agent"), PathBuf::from("bridge"));
+        assert_eq!(
+            drv.classify_session_error("context_length_exceeded"),
+            Some(SessionErrorClass::ContextOverflow)
+        );
+        assert_eq!(
+            drv.classify_session_error("Unable to resume chat"),
+            Some(SessionErrorClass::InvalidOrExpiredSession)
+        );
     }
 }
