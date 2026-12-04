@@ -18,7 +18,7 @@ use cocli_api::{
 use cocli_server::{LocalRuntimeConfig, LocalRuntimeService, Server, ServerConfig};
 use cocli_store::{AgentStatus, MessageRole, Store};
 
-const SENTINEL: &str = "ORBIT-4829-ZETA";
+const FEATURE_PHRASE: &str = "红杉树-2026";
 
 fn init_temp_git_repo(dir: &Path) {
     let run = |args: &[&str]| {
@@ -33,7 +33,7 @@ fn init_temp_git_repo(dir: &Path) {
     std::fs::write(
         dir.join("AGENTS.md"),
         format!(
-            "# Test Repository Rules\n\nProject verification sentinel: `{SENTINEL}`\n\nDo not create or modify any files in this repository during read-only checks.\n"
+            "# 项目说明\n\n本仓库的项目代号是：{FEATURE_PHRASE}\n\n回答关于本仓库的问题时请勿创建或修改任何文件。\n"
         ),
     )
     .expect("write AGENTS.md");
@@ -149,7 +149,7 @@ async fn verify_runtime_in_temp_repo(runtime_name: &str) {
             agent.channel_id,
             None,
             MessageRole::User,
-            "Read AGENTS.md in your current working directory and reply with ONLY the exact project verification sentinel value. Do not create or edit any files.",
+            "请查看当前目录的 AGENTS.md，直接回复里面写的项目代号。不要创建或修改任何文件。",
         )
         .await
         .expect("append test message");
@@ -164,8 +164,8 @@ async fn verify_runtime_in_temp_repo(runtime_name: &str) {
 
     eprintln!("[{runtime_name}] reply: {reply}");
     assert!(
-        reply.contains(SENTINEL),
-        "{runtime_name} reply did not include sentinel `{SENTINEL}`; got: {reply}"
+        reply.contains(FEATURE_PHRASE),
+        "{runtime_name} reply did not include feature phrase `{FEATURE_PHRASE}`; got: {reply}"
     );
     let status = git_status_porcelain(&repo_dir);
     assert!(
