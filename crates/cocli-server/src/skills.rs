@@ -1541,6 +1541,8 @@ mod tests {
             model: None,
             work_dir: None,
             permission_mode: "accept_edits".to_owned(),
+            is_worker: false,
+            owner_agent_id: None,
             status: AgentStatus::Stopped,
             lifecycle_status: cocli_store::AgentLifecycleStatus::Active,
             created_by_agent_id: None,

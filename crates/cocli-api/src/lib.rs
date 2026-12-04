@@ -41,6 +41,7 @@ mod skill_governance_http;
 mod skill_http;
 mod skill_import;
 mod skill_managed_http;
+mod work_http;
 
 /// Deterministic content and manifest digests used by trusted local Skill
 /// profiles. This helper is read-only and never executes artifact content.
@@ -1247,7 +1248,7 @@ impl RuntimeService for EchoRuntimeService {
             binary: None,
             version: Some("local-loop".to_owned()),
             models: vec!["test-model".to_owned()],
-            capabilities: vec!["reply".to_owned()],
+            capabilities: vec!["reply".to_owned(), "work_dir".to_owned()],
             unavailable_reason: None,
         }]
     }
@@ -1263,6 +1264,8 @@ pub(crate) struct AppState {
     runtime: Arc<dyn RuntimeService>,
     deliveries: Arc<DeliveryCoordinator>,
     _delivery_worker: Arc<DeliveryWorker>,
+    work: Arc<work_http::WorkDispatchCoordinator>,
+    _work_worker: Arc<work_http::WorkDispatchWorker>,
     skill_mutation_locks: SkillMutationLocks,
     mcp_apply_locks: McpApplyLocks,
     skill_snapshots: Arc<skill_http::SkillSnapshotCoordinator>,
@@ -1304,7 +1307,7 @@ pub struct DeliveryCoordinator {
     runtime: Arc<dyn RuntimeService>,
     live_events: Arc<dyn LiveEventSink>,
     config: DeliveryConfig,
-    wake: Notify,
+    pub(crate) wake: Notify,
     ready: AtomicBool,
     ready_notify: Notify,
 }
@@ -1357,7 +1360,7 @@ impl DeliveryCoordinator {
         })
     }
 
-    async fn wait_until_ready(&self) {
+    pub(crate) async fn wait_until_ready(&self) {
         while !self.ready.load(Ordering::Acquire) {
             let notified = self.ready_notify.notified();
             if self.ready.load(Ordering::Acquire) {
@@ -1632,10 +1635,17 @@ fn router_with_delivery_config_and_live_events(
     let deliveries = DeliveryCoordinator::new(
         store.clone(),
         Arc::clone(&runtime),
-        live_events,
+        Arc::clone(&live_events),
         delivery_config,
     );
     let delivery_worker = deliveries.spawn();
+    let work = work_http::WorkDispatchCoordinator::new(
+        store.clone(),
+        Arc::clone(&runtime),
+        Arc::clone(&deliveries),
+        live_events,
+    );
+    let work_worker = work.spawn();
     let bridge_router = Router::new()
         .route(
             "/api/bridge/agents/:agent_id/messages",
@@ -1713,6 +1723,18 @@ fn router_with_delivery_config_and_live_events(
             "/api/bridge/agents/:agent_id/doctor",
             get(bridge_machine_doctor),
         )
+        .route(
+            "/api/bridge/agents/:agent_id/work/dispatch",
+            post(work_http::bridge_dispatch_work),
+        )
+        .route(
+            "/api/bridge/agents/:agent_id/work",
+            get(work_http::bridge_list_work),
+        )
+        .route(
+            "/api/bridge/agents/:agent_id/work/:dispatch_id/cancel",
+            post(work_http::bridge_cancel_work),
+        )
         .route_layer(middleware::from_fn_with_state(
             store.clone(),
             authorize_bridge_request,
@@ -1724,6 +1746,7 @@ fn router_with_delivery_config_and_live_events(
         .merge(skill_governance_http::router())
         .merge(skill_managed_http::router())
         .merge(skill_http::router())
+        .merge(work_http::router())
         .merge(bridge_router)
         .route("/healthz", get(health))
         .route("/api/metrics", get(runtime_metrics))
@@ -1869,6 +1892,8 @@ fn router_with_delivery_config_and_live_events(
             runtime,
             deliveries,
             _delivery_worker: delivery_worker,
+            work,
+            _work_worker: work_worker,
             skill_mutation_locks: Arc::new(Mutex::new(HashMap::new())),
             mcp_apply_locks: Arc::new(Mutex::new(HashMap::new())),
             skill_snapshots: skill_http::SkillSnapshotCoordinator::new(),

@@ -47,6 +47,11 @@ pub use skill_governance::{
     SkillGovernanceVerifyStatus, SkillGovernanceWorkspaceLockfile, SkillLockSnapshot, SkillProfile,
     SkillProfileBinding,
 };
+mod work;
+pub use work::{
+    CancelWorkDispatchOutcome, NewWorkDispatch, WorkDispatch, WorkDispatchFilter,
+    WorkDispatchStatus,
+};
 mod workspace;
 pub use workspace::{
     LegacyWorkspace, SubjectType, SubjectWorkspace, Workspace, WorkspaceBinding,
@@ -54,7 +59,7 @@ pub use workspace::{
 };
 
 /// Latest SQLite schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: i64 = 22;
+pub const CURRENT_SCHEMA_VERSION: i64 = 23;
 
 /// Errors returned by the local SQLite store.
 #[derive(Debug, thiserror::Error)]
@@ -495,6 +500,12 @@ pub struct Agent {
     /// Execution permission ceiling (`accept_edits`, `read_only`, `bypass`).
     #[serde(default = "default_agent_permission_mode")]
     pub permission_mode: String,
+    /// Whether this agent is an internal hidden worker created for asynchronous `work.dispatch`.
+    #[serde(default)]
+    pub is_worker: bool,
+    /// Owning assistant agent id when `is_worker` is true.
+    #[serde(default)]
+    pub owner_agent_id: Option<Uuid>,
     /// Current delivery status.
     pub status: AgentStatus,
     /// Persistent identity lifecycle status.
@@ -517,6 +528,8 @@ struct AgentRow {
     model: Option<String>,
     work_dir: Option<String>,
     permission_mode: String,
+    is_worker: bool,
+    owner_agent_id: Option<Uuid>,
     status: String,
     lifecycle_status: String,
     created_by_agent_id: Option<Uuid>,
@@ -538,6 +551,8 @@ impl TryFrom<AgentRow> for Agent {
             model: row.model,
             work_dir: row.work_dir,
             permission_mode: row.permission_mode,
+            is_worker: row.is_worker,
+            owner_agent_id: row.owner_agent_id,
             status: AgentStatus::parse(row.status)?,
             lifecycle_status: AgentLifecycleStatus::parse(row.lifecycle_status)?,
             created_by_agent_id: row.created_by_agent_id,
@@ -1325,6 +1340,8 @@ impl Store {
             model: model.map(str::to_owned),
             work_dir: None,
             permission_mode: default_agent_permission_mode(),
+            is_worker: false,
+            owner_agent_id: None,
             status,
             lifecycle_status: AgentLifecycleStatus::Active,
             created_by_agent_id: None,
@@ -1334,9 +1351,9 @@ impl Store {
         let mut transaction = self.pool.begin().await?;
         query(
             "INSERT INTO agents \
-             (id, channel_id, name, description, instructions, runtime, model, work_dir, permission_mode, status, lifecycle_status, \
+             (id, channel_id, name, description, instructions, runtime, model, work_dir, permission_mode, is_worker, owner_agent_id, status, lifecycle_status, \
               created_by_agent_id, created_by_channel_id, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?, ?)",
         )
         .bind(agent.id)
         .bind(agent.channel_id)
@@ -1397,6 +1414,8 @@ impl Store {
             model: model.map(str::to_owned),
             work_dir: None,
             permission_mode: default_agent_permission_mode(),
+            is_worker: false,
+            owner_agent_id: None,
             status,
             lifecycle_status: AgentLifecycleStatus::Active,
             created_by_agent_id,
@@ -1418,9 +1437,9 @@ impl Store {
         .await?;
         query(
             "INSERT INTO agents \
-             (id, channel_id, name, description, instructions, runtime, model, work_dir, permission_mode, status, lifecycle_status, \
+             (id, channel_id, name, description, instructions, runtime, model, work_dir, permission_mode, is_worker, owner_agent_id, status, lifecycle_status, \
               created_by_agent_id, created_by_channel_id, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?, ?)",
         )
         .bind(agent.id)
         .bind(agent.channel_id)
@@ -1598,16 +1617,16 @@ impl Store {
         rows.into_iter().map(agent_operation_from_row).collect()
     }
 
-    /// Lists all configured agents.
+    /// Lists all user-visible configured agents (excluding hidden workers).
     ///
     /// # Errors
     ///
     /// Returns [`StoreError`] when the query or persisted enum decoding fails.
     pub async fn list_agents(&self) -> Result<Vec<Agent>, StoreError> {
         let rows = query(
-            "SELECT id, channel_id, name, description, instructions, runtime, model, work_dir, permission_mode, status, lifecycle_status, \
+            "SELECT id, channel_id, name, description, instructions, runtime, model, work_dir, permission_mode, is_worker, owner_agent_id, status, lifecycle_status, \
              created_by_agent_id, created_by_channel_id, created_at \
-             FROM agents ORDER BY created_at, id",
+             FROM agents WHERE is_worker = 0 ORDER BY created_at, id",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -1617,7 +1636,7 @@ impl Store {
             .collect()
     }
 
-    /// Lists agents attached to one channel.
+    /// Lists user-visible agents attached to one channel (excluding hidden workers).
     ///
     /// # Errors
     ///
@@ -1626,10 +1645,11 @@ impl Store {
         let rows = query(
             "SELECT agents.id, agents.channel_id, agents.name, agents.description, \
              agents.instructions, agents.runtime, agents.model, agents.work_dir, agents.permission_mode, \
+             agents.is_worker, agents.owner_agent_id, \
              agents.status, agents.lifecycle_status, agents.created_by_agent_id, \
              agents.created_by_channel_id, agents.created_at \
              FROM agents INNER JOIN channel_agents ON channel_agents.agent_id = agents.id \
-             WHERE channel_agents.channel_id = ? ORDER BY channel_agents.joined_at, agents.id",
+             WHERE channel_agents.channel_id = ? AND agents.is_worker = 0 ORDER BY channel_agents.joined_at, agents.id",
         )
         .bind(channel_id)
         .fetch_all(&self.pool)
@@ -2371,7 +2391,7 @@ impl Store {
     /// Returns [`StoreError`] when the query or persisted enum decoding fails.
     pub async fn get_agent(&self, agent_id: Uuid) -> Result<Option<Agent>, StoreError> {
         let row = query(
-            "SELECT id, channel_id, name, description, instructions, runtime, model, work_dir, permission_mode, status, lifecycle_status, \
+            "SELECT id, channel_id, name, description, instructions, runtime, model, work_dir, permission_mode, is_worker, owner_agent_id, status, lifecycle_status, \
              created_by_agent_id, created_by_channel_id, created_at \
              FROM agents WHERE id = ?",
         )
@@ -2414,6 +2434,12 @@ impl Store {
     /// Returns [`StoreError`] when the delete fails.
     pub async fn delete_agent(&self, agent_id: Uuid) -> Result<(), StoreError> {
         let mut transaction = self.pool.begin().await?;
+        query(
+            "UPDATE cocli_installation SET assistant_agent_id = NULL WHERE assistant_agent_id = ?",
+        )
+        .bind(agent_id.to_string())
+        .execute(&mut *transaction)
+        .await?;
         query("DELETE FROM subject_workspaces WHERE subject_type = 'agent' AND subject_id = ?")
             .bind(agent_id)
             .execute(&mut *transaction)
@@ -4087,6 +4113,11 @@ async fn apply_schema(pool: &SqlitePool) -> Result<(), sqlx_core::Error> {
             "agent_work_dir_and_permission_mode",
             include_str!("../migrations/0022_agent_work_dir_and_permission_mode.sql"),
         ),
+        (
+            23,
+            "work_dispatches_and_assistant",
+            include_str!("../migrations/0023_work_dispatches_and_assistant.sql"),
+        ),
     ] {
         let applied_name: Option<String> =
             query_scalar("SELECT name FROM cocli_schema_migrations WHERE version = ?")
@@ -4273,6 +4304,14 @@ async fn sanitize_portable_state(
     query("DELETE FROM skill_governance_plans WHERE status = 'approved'")
         .execute(&mut *transaction)
         .await?;
+    query(
+        "UPDATE work_dispatches \
+         SET status = 'failed', error_detail = 'interrupted by portable backup', finished_at = ? \
+         WHERE status = 'running'",
+    )
+    .bind(now)
+    .execute(&mut *transaction)
+    .await?;
     transaction.commit().await?;
     Ok(())
 }
@@ -4331,6 +4370,7 @@ fn channel_from_row(row: SqliteRow) -> Result<Channel, StoreError> {
 }
 
 fn agent_row_from_sqlite(row: SqliteRow) -> Result<AgentRow, StoreError> {
+    let is_worker_int: i64 = row.try_get("is_worker")?;
     Ok(AgentRow {
         id: row.try_get("id")?,
         channel_id: row.try_get("channel_id")?,
@@ -4341,6 +4381,8 @@ fn agent_row_from_sqlite(row: SqliteRow) -> Result<AgentRow, StoreError> {
         model: row.try_get("model")?,
         work_dir: row.try_get("work_dir")?,
         permission_mode: row.try_get("permission_mode")?,
+        is_worker: is_worker_int != 0,
+        owner_agent_id: row.try_get("owner_agent_id")?,
         status: row.try_get("status")?,
         lifecycle_status: row.try_get("lifecycle_status")?,
         created_by_agent_id: row.try_get("created_by_agent_id")?,

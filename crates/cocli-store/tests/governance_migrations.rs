@@ -76,14 +76,20 @@ const LEGACY_SKILL_MIGRATIONS: [(i64, &str, &str); 3] = [
 
 /// Columns later migrations add to pre-governance tables. A 0012 fixture must
 /// not have them, or re-running those migrations fails on duplicate columns.
-const POST_GOVERNANCE_COLUMNS: [(&str, &str); 4] = [
+const POST_GOVERNANCE_COLUMNS: [(&str, &str); 7] = [
     ("cocli_installation", "product_mode"),
+    ("cocli_installation", "assistant_agent_id"),
     ("delivery_queue", "accepted_at"),
     ("agents", "work_dir"),
     ("agents", "permission_mode"),
+    ("agents", "is_worker"),
+    ("agents", "owner_agent_id"),
 ];
 
-const GOVERNANCE_TABLES: [&str; 20] = [
+const POST_GOVERNANCE_INDEXES: [&str; 1] = ["idx_agents_worker_lookup"];
+
+const GOVERNANCE_TABLES: [&str; 21] = [
+    "work_dispatches",
     "mcp_bundle_import_audits",
     "mcp_apply_runs",
     "mcp_plan_decisions",
@@ -164,6 +170,12 @@ async fn downgrade_to_0012(path: &Path) {
             .execute(&pool)
             .await
             .expect("governance table should drop for lineage fixture");
+    }
+    for index in POST_GOVERNANCE_INDEXES {
+        query(&format!("DROP INDEX IF EXISTS {index}"))
+            .execute(&pool)
+            .await
+            .expect("post-governance index should drop for lineage fixture");
     }
     for (table, column) in POST_GOVERNANCE_COLUMNS {
         query(&format!("ALTER TABLE {table} DROP COLUMN {column}"))

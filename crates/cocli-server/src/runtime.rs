@@ -396,12 +396,22 @@ impl LocalRuntimeService {
         accepted: Option<oneshot::Sender<()>>,
     ) -> Result<String, RuntimeError> {
         let handle = self.session_handle(agent).await?;
+        let (sender_type, sender_name) = match message.role {
+            cocli_store::MessageRole::User => ("user".to_owned(), "user".to_owned()),
+            cocli_store::MessageRole::Assistant => {
+                let name = message
+                    .agent_id
+                    .map(|id| format!("worker:{id}"))
+                    .unwrap_or_else(|| "worker".to_owned());
+                ("agent".to_owned(), name)
+            }
+        };
         let delivery = AgentDeliverMsg {
             agent_id: agent.id.to_string(),
             message: DeliveryMessage {
                 channel_id: message.channel_id,
-                sender_name: "user".to_owned(),
-                sender_type: "user".to_owned(),
+                sender_name,
+                sender_type,
                 content: message.content.clone(),
                 channel_name: "local".to_owned(),
                 channel_type: "channel".to_owned(),
@@ -3369,6 +3379,8 @@ done"#,
             model: Some("test-model".to_owned()),
             work_dir: None,
             permission_mode: "accept_edits".to_owned(),
+            is_worker: false,
+            owner_agent_id: None,
             status: cocli_store::AgentStatus::Running,
             lifecycle_status: cocli_store::AgentLifecycleStatus::Active,
             created_by_agent_id: None,
@@ -3501,6 +3513,8 @@ done"#,
             model: Some("test-model".to_owned()),
             work_dir: None,
             permission_mode: "accept_edits".to_owned(),
+            is_worker: false,
+            owner_agent_id: None,
             status: cocli_store::AgentStatus::Running,
             lifecycle_status: cocli_store::AgentLifecycleStatus::Active,
             created_by_agent_id: None,
@@ -4060,6 +4074,8 @@ done"#,
             model: Some("test-model".to_owned()),
             work_dir: None,
             permission_mode: "accept_edits".to_owned(),
+            is_worker: false,
+            owner_agent_id: None,
             status: cocli_store::AgentStatus::Running,
             lifecycle_status: cocli_store::AgentLifecycleStatus::Active,
             created_by_agent_id: None,

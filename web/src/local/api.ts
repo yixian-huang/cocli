@@ -90,6 +90,31 @@ export interface ProductSettings {
   product_mode: ProductMode
 }
 
+export type WorkDispatchStatus = 'queued' | 'running' | 'done' | 'failed' | 'cancelled'
+
+export interface WorkDispatch {
+  id: string
+  assistant_agent_id: string
+  worker_agent_id: string
+  runtime: string
+  dir: string
+  brief: string
+  source: string | null
+  permission_mode: string
+  status: WorkDispatchStatus
+  result_summary: string | null
+  result_message_id: string | null
+  error_detail: string | null
+  created_at: string
+  started_at: string | null
+  finished_at: string | null
+}
+
+export interface AssistantSetting {
+  assistant_agent_id: string | null
+  agent: Agent | null
+}
+
 export interface Agent {
   id: string
   name: string
@@ -2226,4 +2251,45 @@ export const localApi = {
   },
   listRuntimeActivity: (agentId: string) =>
     request<RuntimeActivity[]>(`/api/agents/${agentId}/activity?limit=100&offset=0`),
+  getAssistantSetting: () =>
+    request<AssistantSetting>('/api/settings/assistant'),
+  setAssistantSetting: (assistantAgentId: string | null) =>
+    request<AssistantSetting>('/api/settings/assistant', {
+      method: 'PUT',
+      body: JSON.stringify({ assistant_agent_id: assistantAgentId }),
+    }),
+  listWorkDispatches: (params?: {
+    assistantAgentId?: string
+    status?: WorkDispatchStatus | 'all'
+    dir?: string
+    limit?: number
+  }) => {
+    const query = new URLSearchParams()
+    if (params?.assistantAgentId) query.set('assistant_agent_id', params.assistantAgentId)
+    if (params?.status) query.set('status', params.status)
+    if (params?.dir) query.set('dir', params.dir)
+    if (params?.limit) query.set('limit', String(params.limit))
+    const suffix = query.toString() ? `?${query}` : ''
+    return request<{ dispatches: WorkDispatch[] }>(`/api/work/dispatches${suffix}`)
+      .then((response) => response.dispatches)
+  },
+  getWorkDispatch: (dispatchId: string) =>
+    request<WorkDispatch>(`/api/work/dispatches/${dispatchId}`),
+  createWorkDispatch: (input: {
+    assistant_agent_id?: string
+    runtime: string
+    dir: string
+    brief: string
+    source?: string
+    model?: string
+    permission_mode?: 'accept_edits' | 'read_only'
+  }) =>
+    request<WorkDispatch>('/api/work/dispatches', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  cancelWorkDispatch: (dispatchId: string) =>
+    request<WorkDispatch>(`/api/work/dispatches/${dispatchId}/cancel`, {
+      method: 'POST',
+    }),
 }

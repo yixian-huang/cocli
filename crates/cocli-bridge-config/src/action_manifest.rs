@@ -128,6 +128,7 @@ pub fn compact_reinforcement_commands() -> String {
                     | "Channels"
                     | "Agents"
                     | "Tasks"
+                    | "Work"
                     | "Memory"
                     | "Self / Reminders / Server"
             )
@@ -181,6 +182,9 @@ mod tests {
             "cocli agent create",
             "cocli task list",
             "cocli task claim",
+            "cocli work dispatch",
+            "cocli work list",
+            "cocli work cancel",
         ] {
             assert!(prompt.contains(needle), "missing {needle}");
         }
@@ -200,6 +204,9 @@ mod tests {
             "cocli agent create",
             "cocli task list",
             "cocli task claim",
+            "cocli work dispatch",
+            "cocli work list",
+            "cocli work cancel",
         ] {
             assert!(prompt.contains(needle), "missing core {needle}");
         }
@@ -220,8 +227,8 @@ mod tests {
         );
         assert_eq!(
             core_cli_phrases().len(),
-            10,
-            "core set should include messaging, channel, agent, and task commands"
+            13,
+            "core set should include messaging, channel, agent, task, and work commands"
         );
     }
 }

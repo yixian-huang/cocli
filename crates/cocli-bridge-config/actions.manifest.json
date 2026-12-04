@@ -490,6 +490,57 @@
       ]
     },
     {
+      "action": "work.dispatch",
+      "tool": "work_dispatch",
+      "cli": [
+        "work",
+        "dispatch"
+      ],
+      "tier": "core",
+      "section": "Work",
+      "summary": "asynchronously dispatch work to a hidden runtime worker in an external directory and return the dispatch id immediately",
+      "example": "cocli work dispatch --runtime codex --dir /path/to/repo --brief \"...\" [--source \"...\"] [--permission-mode accept_edits|read_only]",
+      "flags": [
+        "--runtime",
+        "--dir",
+        "--brief",
+        "--source",
+        "--model",
+        "--permission-mode"
+      ]
+    },
+    {
+      "action": "work.list",
+      "tool": "work_list",
+      "cli": [
+        "work",
+        "list"
+      ],
+      "tier": "core",
+      "section": "Work",
+      "summary": "list work dispatches created by this agent",
+      "example": "cocli work list [--status queued|running|done|failed|cancelled|all] [--limit 50]",
+      "flags": [
+        "--status",
+        "--limit"
+      ]
+    },
+    {
+      "action": "work.cancel",
+      "tool": "work_cancel",
+      "cli": [
+        "work",
+        "cancel"
+      ],
+      "tier": "core",
+      "section": "Work",
+      "summary": "cancel a queued or running work dispatch",
+      "example": "cocli work cancel --id <dispatch_id>",
+      "flags": [
+        "--id"
+      ]
+    },
+    {
       "action": "file.upload",
       "tool": "upload_file",
       "cli": [

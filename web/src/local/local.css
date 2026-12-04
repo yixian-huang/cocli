@@ -3794,3 +3794,199 @@ textarea::placeholder {
     transition-duration: 0.01ms !important;
   }
 }
+
+.work-dispatches-strip {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin-bottom: var(--space-4);
+}
+
+.work-dispatches-strip-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.work-dispatches-strip-header h2 {
+  font-size: 12px;
+  margin: 0;
+}
+
+.work-dispatch-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.work-dispatch-card {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  padding: var(--space-3);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.work-dispatch-card.focused {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.work-dispatch-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.work-dispatch-badges,
+.work-dispatch-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.work-dispatch-runtime {
+  font-family: var(--font-signal);
+  font-size: 12px;
+  font-weight: 600;
+  padding: 2px 6px;
+  border-radius: var(--radius-xs);
+  background: var(--surface-sunken);
+  color: var(--text);
+}
+
+.work-dispatch-status {
+  font-size: 12px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: var(--radius-full);
+  background: var(--surface-sunken);
+  color: var(--text-muted);
+}
+
+.work-dispatch-status.status-running {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.work-dispatch-status.status-done {
+  background: var(--success-soft);
+  color: var(--success);
+}
+
+.work-dispatch-status.status-failed {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.work-dispatch-link {
+  font-family: var(--font-signal);
+  font-size: 11px;
+  color: var(--text-muted);
+  text-decoration: none;
+}
+
+.work-dispatch-link:hover {
+  text-decoration: underline;
+}
+
+.work-dispatch-dir {
+  font-family: var(--font-signal);
+  font-size: 12px;
+  color: var(--text-muted);
+  word-break: break-all;
+}
+
+.work-dispatch-brief,
+.work-dispatch-summary,
+.work-dispatch-error {
+  margin: 0;
+  font-size: 13px;
+  white-space: pre-wrap;
+}
+
+.work-dispatch-summary {
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--line);
+  color: var(--text-soft);
+}
+
+.work-dispatch-error {
+  color: var(--danger);
+}
+
+.work-dispatch-source {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.work-dispatch-source a {
+  color: var(--accent);
+  text-decoration: underline;
+}
+
+.work-dispatch-actions button {
+  font-size: 12px;
+  padding: 4px 8px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--text);
+  cursor: pointer;
+}
+
+.work-dispatch-actions button.work-dispatch-cancel {
+  border-color: var(--danger-line);
+  color: var(--danger);
+}
+
+.work-dispatch-worker-turns {
+  border-top: 1px solid var(--line);
+  padding-top: var(--space-2);
+  font-size: 12px;
+}
+
+.work-worker-turn-list,
+.work-worker-entry-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.work-worker-turn-item {
+  background: var(--surface-sunken);
+  border-radius: var(--radius-xs);
+  padding: var(--space-2);
+}
+
+.work-worker-turn-meta {
+  display: flex;
+  justify-content: space-between;
+  color: var(--text-muted);
+  margin-bottom: var(--space-1);
+}
+
+.work-entry-kind {
+  font-family: var(--font-signal);
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-right: var(--space-2);
+}
+
+.settings-assistant-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}

@@ -6284,3 +6284,636 @@ async fn create_agent_validates_work_dir_and_permission_ceiling_and_doctor_surfa
         .iter()
         .any(|f| f["code"] == "cli_smoke_failed" && f["runtime"] == "claude"));
 }
+
+#[derive(Default)]
+struct WorkTestRuntime {
+    fail_workers: AtomicBool,
+    active_by_dir: Mutex<HashMap<String, usize>>,
+    max_overlap_by_dir: Mutex<HashMap<String, usize>>,
+    executed_briefs: Mutex<Vec<String>>,
+    cancelled_workers: Mutex<Vec<uuid::Uuid>>,
+    /// Briefs matching keys in this map will signal `started` and wait on `release`.
+    gates: Mutex<HashMap<String, (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
+}
+
+impl WorkTestRuntime {
+    fn add_gate(&self, brief_key: &str) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        self.gates.lock().expect("gates").insert(
+            brief_key.to_owned(),
+            (Arc::clone(&started), Arc::clone(&release)),
+        );
+        (started, release)
+    }
+}
+
+#[async_trait]
+impl RuntimeService for WorkTestRuntime {
+    async fn list(&self) -> Vec<RuntimeInfo> {
+        vec![
+            RuntimeInfo {
+                name: "claude".to_owned(),
+                installed: true,
+                binary: Some("/usr/local/bin/claude".to_owned()),
+                version: Some("test".to_owned()),
+                models: vec!["claude-sonnet".to_owned()],
+                capabilities: vec!["reply".to_owned(), "work_dir".to_owned()],
+                unavailable_reason: None,
+            },
+            RuntimeInfo {
+                name: "codex".to_owned(),
+                installed: true,
+                binary: Some("/usr/local/bin/codex".to_owned()),
+                version: Some("test".to_owned()),
+                models: vec!["gpt-6-sol".to_owned()],
+                capabilities: vec!["reply".to_owned(), "work_dir".to_owned()],
+                unavailable_reason: None,
+            },
+        ]
+    }
+
+    async fn reply(&self, agent: &Agent, message: &Message) -> Result<String, RuntimeError> {
+        if agent.is_worker {
+            let dir = agent.work_dir.clone().unwrap_or_default();
+            {
+                let mut active = self.active_by_dir.lock().expect("active_by_dir");
+                let count = active.entry(dir.clone()).or_insert(0);
+                *count += 1;
+                let mut max_overlap = self.max_overlap_by_dir.lock().expect("max_overlap");
+                let entry = max_overlap.entry(dir.clone()).or_insert(0);
+                if *count > *entry {
+                    *entry = *count;
+                }
+            }
+            self.executed_briefs
+                .lock()
+                .expect("executed_briefs")
+                .push(message.content.clone());
+
+            struct ActiveGuard<'a>(&'a Mutex<HashMap<String, usize>>, String);
+            impl Drop for ActiveGuard<'_> {
+                fn drop(&mut self) {
+                    if let Some(count) = self.0.lock().expect("active_by_dir").get_mut(&self.1) {
+                        *count = count.saturating_sub(1);
+                    }
+                }
+            }
+            let _guard = ActiveGuard(&self.active_by_dir, dir.clone());
+
+            let gate = self
+                .gates
+                .lock()
+                .expect("gates")
+                .get(&message.content)
+                .cloned();
+            if let Some((started, release)) = gate {
+                started.notify_waiters();
+                release.notified().await;
+            }
+
+            if self.fail_workers.load(Ordering::Acquire) {
+                return Err(RuntimeError::Delivery("simulated worker crash boom".to_owned()));
+            }
+            return Ok(format!(
+                "worker-done({} @ {}): {}",
+                agent.runtime, dir, message.content
+            ));
+        }
+
+        Ok(format!("assistant-ack: {}", message.content))
+    }
+
+    async fn cancel(&self, agent_id: uuid::Uuid) -> Result<(), RuntimeError> {
+        self.cancelled_workers.lock().expect("cancelled").push(agent_id);
+        Ok(())
+    }
+}
+
+async fn poll_work_dispatch_until<F>(
+    app: axum::Router,
+    dispatch_id: &str,
+    predicate: F,
+) -> Value
+where
+    F: Fn(&Value) -> bool,
+{
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let (status, body) = json_request(
+            app.clone(),
+            "GET",
+            &format!("/api/work/dispatches/{dispatch_id}"),
+            json!(null),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        if predicate(&body) {
+            return body;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for work dispatch {dispatch_id}; last state: {body}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test]
+async fn work_dispatch_end_to_end_reuses_worker_enforces_depth_1_and_wakes_assistant() {
+    let repo_dir = tempdir().expect("temp repo dir");
+    let store = Store::in_memory().await.expect("store should open");
+    let runtime = Arc::new(WorkTestRuntime::default());
+    let app = router_with_delivery_config(
+        store.clone(),
+        runtime,
+        DeliveryConfig {
+            poll_interval: Duration::from_millis(50),
+            ..DeliveryConfig::default()
+        },
+    );
+
+    let (status, assistant) = json_request(
+        app.clone(),
+        "POST",
+        "/api/agents",
+        json!({"name": "chief", "runtime": "claude"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let assistant_id: uuid::Uuid = assistant["id"].as_str().expect("id").parse().expect("uuid");
+
+    // Configure installation default assistant.
+    let (status, setting) = json_request(
+        app.clone(),
+        "PUT",
+        "/api/settings/assistant",
+        json!({"assistant_agent_id": assistant_id}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(setting["assistant_agent_id"], assistant_id.to_string());
+
+    let (status, fetched_setting) =
+        json_request(app.clone(), "GET", "/api/settings/assistant", json!(null)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(fetched_setting["agent"]["name"], "chief");
+
+    // 1. Dispatch via bridge endpoint with opaque source URL.
+    let assistant_token = store
+        .agent_bridge_token(assistant_id)
+        .await
+        .expect("token query")
+        .expect("assistant token");
+    let (status, d1) = bridge_json_request(
+        app.clone(),
+        "POST",
+        &format!("/api/bridge/agents/{assistant_id}/work/dispatch"),
+        json!({
+            "runtime": "codex",
+            "dir": repo_dir.path().to_string_lossy(),
+            "brief": "inspect repo alpha",
+            "source": "https://example.test/work/1"
+        }),
+        &assistant_token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let d1_id = d1["id"].as_str().expect("d1 id").to_owned();
+    let worker_id_1 = d1["worker_agent_id"].as_str().expect("worker id").to_owned();
+
+    // Wait for completion.
+    let d1_done = poll_work_dispatch_until(app.clone(), &d1_id, |d| d["status"] == "done").await;
+    assert_eq!(d1_done["source"], "https://example.test/work/1");
+    assert!(d1_done["result_summary"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("inspect repo alpha"));
+    assert!(d1_done["result_message_id"].as_str().is_some());
+
+    // Hidden worker must NOT appear in GET /api/agents.
+    let (status, agents) = json_request(app.clone(), "GET", "/api/agents", json!(null)).await;
+    assert_eq!(status, StatusCode::OK);
+    let agent_ids: Vec<&str> = agents
+        .as_array()
+        .expect("agents array")
+        .iter()
+        .filter_map(|a| a["id"].as_str())
+        .collect();
+    assert!(agent_ids.contains(&assistant_id.to_string().as_str()));
+    assert!(!agent_ids.contains(&worker_id_1.as_str()));
+
+    // Wait for assistant to be woken up and reply in its direct channel.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let messages = loop {
+        let (status, msgs) = json_request(
+            app.clone(),
+            "GET",
+            &format!("/api/agents/{assistant_id}/messages"),
+            json!(null),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let list = msgs.as_array().expect("messages array").clone();
+        if list.iter().any(|m| {
+            m["agent_id"].as_str() == Some(assistant_id.to_string().as_str())
+                && m["content"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("assistant-ack:")
+        }) {
+            break list;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for assistant wakeup reply; messages: {list:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert!(messages
+        .iter()
+        .any(|m| m["agent_id"].as_str() == Some(worker_id_1.as_str())
+            && m["content"].as_str().unwrap_or_default().contains(&d1_id)));
+
+    // 2. Second dispatch via HTTP omitting assistant_agent_id reuses default assistant AND same worker.
+    let (status, d2) = json_request(
+        app.clone(),
+        "POST",
+        "/api/work/dispatches",
+        json!({
+            "runtime": "codex",
+            "dir": repo_dir.path().to_string_lossy(),
+            "brief": "inspect repo beta"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(d2["worker_agent_id"].as_str(), Some(worker_id_1.as_str()));
+    let d2_id = d2["id"].as_str().expect("d2 id");
+    poll_work_dispatch_until(app.clone(), d2_id, |d| d["status"] == "done").await;
+
+    // 3. Bridge work.list returns both dispatches.
+    let (status, listed) = bridge_json_request(
+        app.clone(),
+        "GET",
+        &format!("/api/bridge/agents/{assistant_id}/work"),
+        json!(null),
+        &assistant_token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(listed["dispatches"].as_array().expect("dispatches").len(), 2);
+
+    // 4. Depth-1 guard: hidden worker cannot dispatch further work.
+    let worker_uuid: uuid::Uuid = worker_id_1.parse().expect("worker uuid");
+    let worker_token = store
+        .agent_bridge_token(worker_uuid)
+        .await
+        .expect("worker token query")
+        .expect("worker token");
+    let (status, err) = bridge_json_request(
+        app,
+        "POST",
+        &format!("/api/bridge/agents/{worker_uuid}/work/dispatch"),
+        json!({
+            "runtime": "codex",
+            "dir": repo_dir.path().to_string_lossy(),
+            "brief": "nested dispatch should fail"
+        }),
+        &worker_token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(err["error"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("depth is 1"));
+}
+
+#[tokio::test]
+async fn work_dispatch_failure_marks_failed_and_wakes_assistant() {
+    let repo_dir = tempdir().expect("temp repo dir");
+    let store = Store::in_memory().await.expect("store should open");
+    let runtime = Arc::new(WorkTestRuntime::default());
+    runtime.fail_workers.store(true, Ordering::Release);
+    let app = router_with_delivery_config(
+        store,
+        runtime,
+        DeliveryConfig {
+            poll_interval: Duration::from_millis(50),
+            ..DeliveryConfig::default()
+        },
+    );
+
+    let (_, assistant) = json_request(
+        app.clone(),
+        "POST",
+        "/api/agents",
+        json!({"name": "chief", "runtime": "claude"}),
+    )
+    .await;
+    let assistant_id = assistant["id"].as_str().expect("assistant id");
+
+    let (status, dispatch) = json_request(
+        app.clone(),
+        "POST",
+        "/api/work/dispatches",
+        json!({
+            "assistant_agent_id": assistant_id,
+            "runtime": "codex",
+            "dir": repo_dir.path().to_string_lossy(),
+            "brief": "will fail"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let dispatch_id = dispatch["id"].as_str().expect("dispatch id");
+
+    let failed = poll_work_dispatch_until(app.clone(), dispatch_id, |d| d["status"] == "failed").await;
+    assert!(failed["error_detail"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("simulated worker crash boom"));
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let (_, msgs) = json_request(
+            app.clone(),
+            "GET",
+            &format!("/api/agents/{assistant_id}/messages"),
+            json!(null),
+        )
+        .await;
+        let list = msgs.as_array().expect("messages");
+        if list.iter().any(|m| {
+            m["agent_id"].as_str() == Some(assistant_id)
+                && m["content"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("simulated worker crash boom")
+        }) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for assistant failure wakeup; messages: {list:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test]
+async fn work_dispatch_serializes_same_dir_and_supports_cancel_queued_and_running() {
+    let dir_a = tempdir().expect("dir_a");
+    let dir_b = tempdir().expect("dir_b");
+    let store = Store::in_memory().await.expect("store should open");
+    let runtime = Arc::new(WorkTestRuntime::default());
+    let (job1_started, _job1_release) = runtime.add_gate("job-1-blocking");
+    let app = router_with_delivery_config(
+        store.clone(),
+        Arc::clone(&runtime) as Arc<dyn RuntimeService>,
+        DeliveryConfig {
+            poll_interval: Duration::from_millis(50),
+            ..DeliveryConfig::default()
+        },
+    );
+
+    let (_, assistant) = json_request(
+        app.clone(),
+        "POST",
+        "/api/agents",
+        json!({"name": "chief", "runtime": "claude"}),
+    )
+    .await;
+    let assistant_id: uuid::Uuid = assistant["id"].as_str().expect("id").parse().expect("uuid");
+    let assistant_token = store
+        .agent_bridge_token(assistant_id)
+        .await
+        .expect("token")
+        .expect("token value");
+
+    // Enqueue 3 dispatches on dir_a (using two different runtimes to prove dir lock applies across workers too).
+    let (_, d1) = json_request(
+        app.clone(),
+        "POST",
+        "/api/work/dispatches",
+        json!({
+            "assistant_agent_id": assistant_id,
+            "runtime": "codex",
+            "dir": dir_a.path().to_string_lossy(),
+            "brief": "job-1-blocking"
+        }),
+    )
+    .await;
+    let d1_id = d1["id"].as_str().expect("d1").to_owned();
+    tokio::time::timeout(Duration::from_secs(5), job1_started.notified())
+        .await
+        .expect("job 1 should start");
+
+    let (_, d2) = json_request(
+        app.clone(),
+        "POST",
+        "/api/work/dispatches",
+        json!({
+            "assistant_agent_id": assistant_id,
+            "runtime": "claude",
+            "dir": dir_a.path().to_string_lossy(),
+            "brief": "job-2-cancel-while-queued"
+        }),
+    )
+    .await;
+    let d2_id = d2["id"].as_str().expect("d2").to_owned();
+
+    let (_, d3) = json_request(
+        app.clone(),
+        "POST",
+        "/api/work/dispatches",
+        json!({
+            "assistant_agent_id": assistant_id,
+            "runtime": "codex",
+            "dir": dir_a.path().to_string_lossy(),
+            "brief": "job-3-runs-after-cancel"
+        }),
+    )
+    .await;
+    let d3_id = d3["id"].as_str().expect("d3").to_owned();
+
+    // Job 4 on dir_b must NOT be blocked by dir_a!
+    let (_, d4) = json_request(
+        app.clone(),
+        "POST",
+        "/api/work/dispatches",
+        json!({
+            "assistant_agent_id": assistant_id,
+            "runtime": "codex",
+            "dir": dir_b.path().to_string_lossy(),
+            "brief": "job-4-other-dir"
+        }),
+    )
+    .await;
+    let d4_id = d4["id"].as_str().expect("d4").to_owned();
+    poll_work_dispatch_until(app.clone(), &d4_id, |d| d["status"] == "done").await;
+
+    // Confirm d2 and d3 are still queued while d1 is running on dir_a.
+    let (_, d2_now) = json_request(
+        app.clone(),
+        "GET",
+        &format!("/api/work/dispatches/{d2_id}"),
+        json!(null),
+    )
+    .await;
+    assert_eq!(d2_now["status"], "queued");
+
+    // Cancel queued d2 via HTTP.
+    let (status, d2_cancelled) = json_request(
+        app.clone(),
+        "POST",
+        &format!("/api/work/dispatches/{d2_id}/cancel"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(d2_cancelled["status"], "cancelled");
+
+    // Cancel running d1 via Bridge.
+    let (status, d1_cancelled) = bridge_json_request(
+        app.clone(),
+        "POST",
+        &format!("/api/bridge/agents/{assistant_id}/work/{d1_id}/cancel"),
+        json!({}),
+        &assistant_token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(d1_cancelled["status"], "cancelled");
+
+    // Job 3 should now claim and finish!
+    poll_work_dispatch_until(app.clone(), &d3_id, |d| d["status"] == "done").await;
+
+    // Verify strict same-dir serialization and that cancelled queued job 2 never ran.
+    let canonical_a = std::fs::canonicalize(dir_a.path())
+        .expect("canonical a")
+        .to_string_lossy()
+        .into_owned();
+    assert_eq!(
+        runtime
+            .max_overlap_by_dir
+            .lock()
+            .expect("max_overlap")
+            .get(&canonical_a)
+            .copied(),
+        Some(1)
+    );
+    let executed = runtime.executed_briefs.lock().expect("briefs").clone();
+    assert!(!executed.iter().any(|b| b == "job-2-cancel-while-queued"));
+    assert!(executed.iter().any(|b| b == "job-3-runs-after-cancel"));
+    assert!(!runtime.cancelled_workers.lock().expect("cancelled").is_empty());
+}
+
+#[tokio::test]
+async fn work_dispatch_persists_across_restart_fails_stale_running_and_resumes_queued() {
+    let db_dir = tempdir().expect("db dir");
+    let repo_dir = tempdir().expect("repo dir");
+    let db_path = db_dir.path().join("cocli.sqlite3");
+    let canonical_repo = std::fs::canonicalize(repo_dir.path())
+        .expect("canonical repo")
+        .to_string_lossy()
+        .into_owned();
+
+    // First process: create assistant, worker, one claimed running dispatch, one queued dispatch, then drop.
+    let (assistant_id, worker_id, stale_id, queued_id) = {
+        let store = Store::open(&db_path).await.expect("open db");
+        let assistant = store
+            .create_standalone_agent("chief", "claude", None, AgentStatus::Running, None, None)
+            .await
+            .expect("create assistant");
+        let worker = store
+            .ensure_worker_agent(assistant.id, "codex", &canonical_repo, None, "accept_edits")
+            .await
+            .expect("create worker");
+        let stale = store
+            .create_work_dispatch(cocli_store::NewWorkDispatch {
+                assistant_agent_id: assistant.id,
+                worker_agent_id: worker.id,
+                runtime: "codex".to_owned(),
+                dir: canonical_repo.clone(),
+                brief: "stale running before crash".to_owned(),
+                source: None,
+                permission_mode: "accept_edits".to_owned(),
+            })
+            .await
+            .expect("create stale");
+        let claimed = store
+            .claim_next_work_dispatch()
+            .await
+            .expect("claim stale")
+            .expect("claimed row");
+        assert_eq!(claimed.id, stale.id);
+
+        let queued = store
+            .create_work_dispatch(cocli_store::NewWorkDispatch {
+                assistant_agent_id: assistant.id,
+                worker_agent_id: worker.id,
+                runtime: "codex".to_owned(),
+                dir: canonical_repo.clone(),
+                brief: "queued survives restart".to_owned(),
+                source: Some("restart-check".to_owned()),
+                permission_mode: "accept_edits".to_owned(),
+            })
+            .await
+            .expect("create queued");
+        store.close().await;
+        (assistant.id, worker.id, stale.id, queued.id)
+    };
+
+    // Second process: reopen store and start router.
+    let store = Store::open(&db_path).await.expect("reopen db");
+    let runtime = Arc::new(WorkTestRuntime::default());
+    let app = router_with_delivery_config(
+        store,
+        runtime,
+        DeliveryConfig {
+            poll_interval: Duration::from_millis(50),
+            ..DeliveryConfig::default()
+        },
+    );
+
+    let stale_after =
+        poll_work_dispatch_until(app.clone(), &stale_id.to_string(), |d| d["status"] == "failed")
+            .await;
+    assert!(stale_after["error_detail"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("restarted"));
+
+    let queued_after =
+        poll_work_dispatch_until(app.clone(), &queued_id.to_string(), |d| d["status"] == "done")
+            .await;
+    assert_eq!(queued_after["worker_agent_id"], worker_id.to_string());
+    assert!(queued_after["result_summary"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("queued survives restart"));
+
+    // Subsequent dispatch after restart still reuses the persisted worker.
+    let (status, follow_up) = json_request(
+        app.clone(),
+        "POST",
+        "/api/work/dispatches",
+        json!({
+            "assistant_agent_id": assistant_id,
+            "runtime": "codex",
+            "dir": repo_dir.path().to_string_lossy(),
+            "brief": "after restart reuse"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(follow_up["worker_agent_id"], worker_id.to_string());
+    poll_work_dispatch_until(
+        app,
+        follow_up["id"].as_str().expect("id"),
+        |d| d["status"] == "done",
+    )
+    .await;
+}

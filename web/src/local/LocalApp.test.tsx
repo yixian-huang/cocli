@@ -80,6 +80,7 @@ describe('LocalApp', () => {
   let mcpRollbackRequested = false
 
   afterEach(() => {
+    window.location.hash = ''
     vi.unstubAllGlobals()
   })
 
@@ -2646,5 +2647,128 @@ describe('LocalApp', () => {
       target: { value: 'replied' },
     })
     expect(screen.getByText('working')).toBeInTheDocument()
+  })
+
+  it('supports #/work/<id> and #/agent/<id> routing, source link rendering, cancel, and worker turn inspection', async () => {
+    const dispatchRunning = {
+      id: 'work-running-1',
+      assistant_agent_id: createdAgent.id,
+      worker_agent_id: 'worker-1',
+      runtime: 'codex',
+      dir: '/tmp/example-repo',
+      brief: 'Fix the failing unit test',
+      source: 'https://example.test/issues/42',
+      permission_mode: 'accept_edits',
+      status: 'running' as const,
+      result_summary: null,
+      result_message_id: null,
+      error_detail: null,
+      created_at: '2026-10-25T10:00:00Z',
+      started_at: '2026-10-25T10:00:01Z',
+      finished_at: null,
+    }
+    const dispatchDone = {
+      id: 'work-done-2',
+      assistant_agent_id: createdAgent.id,
+      worker_agent_id: 'worker-1',
+      runtime: 'codex',
+      dir: '/tmp/example-repo',
+      brief: 'Summarize README',
+      source: 'plain opaque note',
+      permission_mode: 'read_only',
+      status: 'done' as const,
+      result_summary: 'README describes a Rust CLI.',
+      result_message_id: 'msg-worker-1',
+      error_detail: null,
+      created_at: '2026-10-25T09:50:00Z',
+      started_at: '2026-10-25T09:50:01Z',
+      finished_at: '2026-10-25T09:51:00Z',
+    }
+    let dispatches: Array<typeof dispatchRunning | typeof dispatchDone | (Omit<typeof dispatchRunning, 'status'> & { status: 'cancelled' })> = [dispatchRunning, dispatchDone]
+
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input)
+      if (path === '/api/product') return jsonResponse({ product_mode: 'task' })
+      if (path === '/api/settings/assistant') {
+        return jsonResponse({ assistant_agent_id: createdAgent.id, agent: createdAgent })
+      }
+      if (path === '/api/runtimes') return jsonResponse([runtime])
+      if (path === '/api/channels') return jsonResponse([channel])
+      if (path === '/api/agents') return jsonResponse([createdAgent])
+      if (path === `/api/channels/${channel.id}/agents`) return jsonResponse([])
+      if (path === `/api/channels/${channel.id}/workspaces`) return jsonResponse([])
+      if (path === `/api/channels/${channel.id}/messages`) return jsonResponse([])
+      if (path === `/api/channels/${channel.id}/deliveries`) return jsonResponse([])
+      if (path === `/api/agents/${createdAgent.id}/messages`) return jsonResponse([])
+      if (path === `/api/agents/${createdAgent.id}/channels`) return jsonResponse([])
+      if (path === `/api/agents/${createdAgent.id}/workspaces`) return jsonResponse([])
+      if (path === `/api/agents/${createdAgent.id}/working`) return jsonResponse(null)
+      if (path === `/api/agents/${createdAgent.id}/operations`) return jsonResponse([])
+      if (path === `/api/agents/${createdAgent.id}/deliveries`) return jsonResponse([])
+      if (path === `/api/work/dispatches?assistant_agent_id=${createdAgent.id}`) {
+        return jsonResponse({ dispatches })
+      }
+      if (path === `/api/work/dispatches/${dispatchRunning.id}`) {
+        return jsonResponse(dispatches.find((d) => d.id === dispatchRunning.id) ?? dispatchRunning)
+      }
+      if (path === `/api/work/dispatches/${dispatchRunning.id}/cancel` && init?.method === 'POST') {
+        const cancelled = { ...dispatchRunning, status: 'cancelled' as const }
+        dispatches = dispatches.map((d) => (d.id === dispatchRunning.id ? cancelled : d))
+        return jsonResponse(cancelled)
+      }
+      if (path.startsWith('/api/agents/worker-1/turns')) {
+        return jsonResponse([
+          {
+            id: 'turn-w-1',
+            agentId: 'worker-1',
+            sessionId: 'sess-w-1',
+            turnNumber: 1,
+            startedAt: '2026-10-25T09:50:01Z',
+            endedAt: '2026-10-25T09:51:00Z',
+            inputTokens: 120,
+            outputTokens: 45,
+            costUsd: 0.01,
+            contextWindow: 128000,
+            sessionType: 'chat',
+            entries: [
+              { kind: 'text', text: 'Inspected README.md successfully.' },
+            ],
+          },
+        ])
+      }
+      return jsonResponse({})
+    }))
+
+    window.location.hash = `#/work/${dispatchRunning.id}`
+    render(<LocalApp />)
+
+    expect(await screen.findByRole('heading', { name: '@builder' })).toBeInTheDocument()
+    const runningCard = await screen.findByText('Fix the failing unit test')
+    const cardEl = runningCard.closest('article')
+    expect(cardEl).toHaveClass('focused')
+
+    // URL source renders as an external link; non-URL source renders as plain text.
+    const urlLink = screen.getByRole('link', { name: 'https://example.test/issues/42' })
+    expect(urlLink).toHaveAttribute('href', 'https://example.test/issues/42')
+    expect(screen.getByText('plain opaque note')).toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: 'plain opaque note' })).not.toBeInTheDocument()
+
+    // Inspect worker turns inline.
+    const doneCard = screen.getByText('Summarize README').closest('article') as HTMLElement
+    fireEvent.click(within(doneCard).getByRole('button', { name: 'Inspect worker' }))
+    expect(await screen.findByText('Inspected README.md successfully.')).toBeInTheDocument()
+
+    // Cancel running dispatch.
+    fireEvent.click(within(cardEl as HTMLElement).getByRole('button', { name: 'Cancel work' }))
+    await waitFor(() => {
+      expect(within(cardEl as HTMLElement).getByText('Cancelled')).toBeInTheDocument()
+    })
+
+    // #/agent/<id> clears focused work highlight and opens the agent direct chat.
+    window.location.hash = `#/agent/${createdAgent.id}`
+    fireEvent(window, new HashChangeEvent('hashchange'))
+    await waitFor(() => {
+      expect(cardEl).not.toHaveClass('focused')
+    })
   })
 })

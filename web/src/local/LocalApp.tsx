@@ -44,6 +44,9 @@ import {
   type PendingDelivery,
   type DeliveryState,
   type ProductMode,
+  type RuntimeTurn,
+  type WorkDispatch,
+  type WorkDispatchStatus,
 } from './api'
 import { LocalSelect } from './LocalSelect'
 import { LocalHistoryWorkspace } from './LocalHistoryWorkspace'
@@ -74,6 +77,32 @@ type WorkspaceView =
   | 'settings'
 
 type RailCreate = 'auto' | 'channel' | 'agent' | 'none'
+
+type HashRoute =
+  | { kind: 'work'; id: string }
+  | { kind: 'agent'; id: string }
+  | null
+
+function parseHashRoute(hash: string): HashRoute {
+  const normalized = hash.replace(/^#/, '')
+  const workMatch = /^\/work\/([^/?#]+)$/.exec(normalized)
+  if (workMatch) return { kind: 'work', id: decodeURIComponent(workMatch[1]) }
+  const agentMatch = /^\/agent\/([^/?#]+)$/.exec(normalized)
+  if (agentMatch) return { kind: 'agent', id: decodeURIComponent(agentMatch[1]) }
+  return null
+}
+
+function isHttpUrl(value: string): boolean {
+  return /^https?:\/\/\S+$/i.test(value.trim())
+}
+
+function upsertWorkDispatch(current: WorkDispatch[], next: WorkDispatch): WorkDispatch[] {
+  const index = current.findIndex((item) => item.id === next.id)
+  if (index >= 0) {
+    return current.map((item) => (item.id === next.id ? next : item))
+  }
+  return [next, ...current]
+}
 
 function isAgentWorkspaceView(view: WorkspaceView): boolean {
   return view === 'agent'
@@ -187,6 +216,12 @@ export function LocalApp() {
   const [agentWorkspaces, setAgentWorkspaces] = useState<Workspace[]>([])
   const [agentWorkingState, setAgentWorkingState] = useState<WorkingState | null>(null)
   const [agentOperations, setAgentOperations] = useState<AgentOperation[]>([])
+  const [assistantAgentId, setAssistantAgentId] = useState<string | null>(null)
+  const [agentWorkDispatches, setAgentWorkDispatches] = useState<WorkDispatch[]>([])
+  const [focusedWorkId, setFocusedWorkId] = useState<string | null>(null)
+  const [expandedWorkerDispatchId, setExpandedWorkerDispatchId] = useState<string | null>(null)
+  const [workerTurnsByDispatch, setWorkerTurnsByDispatch] = useState<Record<string, RuntimeTurn[]>>({})
+  const [workerTurnsLoadingId, setWorkerTurnsLoadingId] = useState<string | null>(null)
   const [agentDraft, setAgentDraft] = useState('')
   const [workspaceKind, setWorkspaceKind] = useState<BuiltInWorkspaceProviderKey>('directory')
   const [workspaceLocator, setWorkspaceLocator] = useState('')
@@ -299,19 +334,48 @@ export function LocalApp() {
     let cancelled = false
     async function bootstrap() {
       try {
-        const [nextRuntimes, nextChannels, nextAgents, product] = await Promise.all([
+        const [nextRuntimes, nextChannels, nextAgents, product, assistantSetting] = await Promise.all([
           localApi.listRuntimes(),
           localApi.listChannels(),
           localApi.listAgents(),
           localApi.getProduct().catch(() => ({ product_mode: 'task' as const })),
+          localApi.getAssistantSetting().catch(() => ({ assistant_agent_id: null, agent: null })),
         ])
         if (cancelled) return
         setRuntimes(nextRuntimes)
         setChannels(nextChannels)
         setAgents(nextAgents)
         setProductMode(product.product_mode)
+        setAssistantAgentId(assistantSetting.assistant_agent_id)
         setActiveChannelId((current) => current ?? nextChannels[0]?.id ?? null)
-        setActiveAgentId((current) => current ?? nextAgents[0]?.id ?? null)
+
+        const initialRoute = parseHashRoute(window.location.hash)
+        if (initialRoute?.kind === 'agent') {
+          setActiveAgentId(initialRoute.id)
+          setWorkspaceView('agent')
+        } else if (initialRoute?.kind === 'work') {
+          setFocusedWorkId(initialRoute.id)
+          try {
+            const dispatch = await localApi.getWorkDispatch(initialRoute.id)
+            if (!cancelled) {
+              setActiveAgentId(dispatch.assistant_agent_id)
+              setAgentWorkDispatches((current) => upsertWorkDispatch(current, dispatch))
+              setWorkspaceView('agent')
+            }
+          } catch {
+            if (!cancelled) {
+              setActiveAgentId((current) => current ?? assistantSetting.assistant_agent_id ?? nextAgents[0]?.id ?? null)
+            }
+          }
+        } else if (
+          assistantSetting.assistant_agent_id
+          && nextAgents.some((agent) => agent.id === assistantSetting.assistant_agent_id)
+        ) {
+          setActiveAgentId(assistantSetting.assistant_agent_id)
+          setWorkspaceView('agent')
+        } else {
+          setActiveAgentId((current) => current ?? nextAgents[0]?.id ?? null)
+        }
         const firstRuntime = nextRuntimes.find((runtime) => runtime.installed)
         setRuntimeName((current) => current || firstRuntime?.name || '')
         setModel((current) => current || firstRuntime?.models[0] || '')
@@ -325,6 +389,27 @@ export function LocalApp() {
     return () => {
       cancelled = true
     }
+  }, [])
+
+  useEffect(() => {
+    const onHashChange = () => {
+      const route = parseHashRoute(window.location.hash)
+      if (!route) return
+      if (route.kind === 'agent') {
+        setFocusedWorkId(null)
+        setActiveAgentId(route.id)
+        setWorkspaceView('agent')
+      } else if (route.kind === 'work') {
+        setFocusedWorkId(route.id)
+        void localApi.getWorkDispatch(route.id).then((dispatch) => {
+          setActiveAgentId(dispatch.assistant_agent_id)
+          setAgentWorkDispatches((current) => upsertWorkDispatch(current, dispatch))
+          setWorkspaceView('agent')
+        }).catch(() => undefined)
+      }
+    }
+    window.addEventListener('hashchange', onHashChange)
+    return () => window.removeEventListener('hashchange', onHashChange)
   }, [])
 
   useEffect(() => {
@@ -369,6 +454,7 @@ export function LocalApp() {
       setAgentWorkspaces([])
       setAgentWorkingState(null)
       setAgentOperations([])
+      setAgentWorkDispatches([])
       return
     }
     let cancelled = false
@@ -377,20 +463,28 @@ export function LocalApp() {
       if (refreshing) return
       refreshing = true
       try {
-        const [nextMessages, nextChannels, nextWorkspaces, nextWorkingState, nextOperations] =
-          await Promise.all([
-            localApi.listAgentMessages(activeAgentId),
-            localApi.listAgentChannels(activeAgentId),
-            localApi.listAgentWorkspaces(activeAgentId),
-            localApi.getAgentWorkingState(activeAgentId),
-            localApi.listAgentOperations(activeAgentId),
-          ])
+        const [
+          nextMessages,
+          nextChannels,
+          nextWorkspaces,
+          nextWorkingState,
+          nextOperations,
+          nextDispatches,
+        ] = await Promise.all([
+          localApi.listAgentMessages(activeAgentId),
+          localApi.listAgentChannels(activeAgentId),
+          localApi.listAgentWorkspaces(activeAgentId),
+          localApi.getAgentWorkingState(activeAgentId),
+          localApi.listAgentOperations(activeAgentId),
+          localApi.listWorkDispatches({ assistantAgentId: activeAgentId }).catch(() => []),
+        ])
         if (cancelled) return
         setAgentMessages(nextMessages)
         setAgentChannels(nextChannels.filter((channel) => !channel.is_system))
         setAgentWorkspaces(nextWorkspaces)
         setAgentWorkingState(nextWorkingState)
         setAgentOperations(nextOperations)
+        setAgentWorkDispatches(nextDispatches)
       } catch (nextError) {
         if (!cancelled) setError(errorMessage(nextError))
       } finally {
@@ -555,6 +649,14 @@ export function LocalApp() {
     }
     const unsubscribe = localApi.subscribeToEvents((event: LiveEvent) => {
       if (event.agentId !== agentId) return
+      if (event.kind === 'work_dispatch_updated') {
+        const dispatch = event.payload.dispatch as WorkDispatch | undefined
+        if (dispatch && typeof dispatch.id === 'string') {
+          setAgentWorkDispatches((current) => upsertWorkDispatch(current, dispatch))
+          void refreshAgentMessages()
+        }
+        return
+      }
       if (event.kind === 'delivery_completed') {
         const deliveryId = typeof event.payload.deliveryId === 'string'
           ? event.payload.deliveryId
@@ -651,6 +753,13 @@ export function LocalApp() {
     const timer = window.setTimeout(() => setPendingMessageId(null), 1_600)
     return () => window.clearTimeout(timer)
   }, [messages, pendingMessageId, workspaceView])
+
+  useEffect(() => {
+    if (workspaceView !== 'agent' || !focusedWorkId) return
+    const target = document.getElementById(`work-dispatch-${focusedWorkId}`)
+    if (!target) return
+    target.scrollIntoView({ behavior: 'smooth', block: 'center' })
+  }, [agentWorkDispatches, focusedWorkId, workspaceView])
 
   function formatTime(value: string): string {
     return new Intl.DateTimeFormat(language, {
@@ -978,6 +1087,64 @@ export function LocalApp() {
       setError(errorMessage(nextError))
     } finally {
       setPending(null)
+    }
+  }
+
+  async function updateAssistantSetting(agentId: string | null) {
+    setPending('assistant-setting')
+    setError(null)
+    try {
+      const next = await localApi.setAssistantSetting(agentId)
+      setAssistantAgentId(next.assistant_agent_id)
+    } catch (nextError) {
+      setError(errorMessage(nextError))
+    } finally {
+      setPending(null)
+    }
+  }
+
+  async function cancelWorkDispatch(dispatchId: string) {
+    setPending(`work-cancel-${dispatchId}`)
+    setError(null)
+    try {
+      const updated = await localApi.cancelWorkDispatch(dispatchId)
+      setAgentWorkDispatches((current) => upsertWorkDispatch(current, updated))
+    } catch (nextError) {
+      setError(errorMessage(nextError))
+    } finally {
+      setPending(null)
+    }
+  }
+
+  async function toggleInspectWorker(dispatch: WorkDispatch) {
+    if (expandedWorkerDispatchId === dispatch.id) {
+      setExpandedWorkerDispatchId(null)
+      return
+    }
+    setExpandedWorkerDispatchId(dispatch.id)
+    setWorkerTurnsLoadingId(dispatch.id)
+    try {
+      const turns = await localApi.listRuntimeTurns(dispatch.worker_agent_id)
+      setWorkerTurnsByDispatch((current) => ({ ...current, [dispatch.id]: turns }))
+    } catch (nextError) {
+      setError(errorMessage(nextError))
+    } finally {
+      setWorkerTurnsLoadingId((current) => (current === dispatch.id ? null : current))
+    }
+  }
+
+  function workStatusLabel(status: WorkDispatchStatus): string {
+    switch (status) {
+      case 'queued':
+        return t('workStatusQueued')
+      case 'running':
+        return t('workStatusRunning')
+      case 'done':
+        return t('workStatusDone')
+      case 'failed':
+        return t('workStatusFailed')
+      case 'cancelled':
+        return t('workStatusCancelled')
     }
   }
 
@@ -1858,6 +2025,18 @@ export function LocalApp() {
                   <span className="channel-members-trigger">{agentChatStatus}</span>
                   <button
                     type="button"
+                    className={`agent-lifecycle-control${assistantAgentId === activeAgent.id ? ' active' : ''}`}
+                    disabled={pending === 'assistant-setting'}
+                    onClick={() => void updateAssistantSetting(
+                      assistantAgentId === activeAgent.id ? null : activeAgent.id,
+                    )}
+                  >
+                    {assistantAgentId === activeAgent.id
+                      ? t('defaultAssistantActive')
+                      : t('defaultAssistantSet')}
+                  </button>
+                  <button
+                    type="button"
                     className="agent-lifecycle-control"
                     disabled={pending === activeAgent.id}
                     onClick={() => void setAgentStatus(
@@ -1974,15 +2153,127 @@ export function LocalApp() {
                 <h2>{t('agentSelect')}</h2>
               </div>
             )}
-            {activeAgent && agentMessages.length === 0 && Object.keys(agentLiveTurns).length === 0 && (
+            {activeAgent && agentMessages.length === 0 && agentWorkDispatches.length === 0 && Object.keys(agentLiveTurns).length === 0 && (
               <div className="empty-state">
                 <h2>{t('agentNoMessages')}</h2>
               </div>
             )}
+            {activeAgent && agentWorkDispatches.length > 0 && (
+              <section className="work-dispatches-strip" aria-label={t('workDispatchesTitle')}>
+                <header className="work-dispatches-strip-header">
+                  <h2>{t('workDispatchesTitle')}</h2>
+                  <span>{agentWorkDispatches.length}</span>
+                </header>
+                <div className="work-dispatch-list">
+                  {agentWorkDispatches.map((dispatch) => {
+                    const isActive = dispatch.status === 'queued' || dispatch.status === 'running'
+                    const isExpanded = expandedWorkerDispatchId === dispatch.id
+                    const turns = workerTurnsByDispatch[dispatch.id]
+                    return (
+                      <article
+                        key={dispatch.id}
+                        id={`work-dispatch-${dispatch.id}`}
+                        className={`work-dispatch-card status-${dispatch.status}${focusedWorkId === dispatch.id ? ' focused' : ''}`}
+                      >
+                        <header className="work-dispatch-header">
+                          <div className="work-dispatch-badges">
+                            <span className="work-dispatch-runtime">{dispatch.runtime}</span>
+                            <span className={`work-dispatch-status status-${dispatch.status}`}>
+                              {workStatusLabel(dispatch.status)}
+                            </span>
+                            <a
+                              className="work-dispatch-link"
+                              href={`#/work/${dispatch.id}`}
+                            >
+                              #{dispatch.id.slice(0, 8)}
+                            </a>
+                          </div>
+                          <div className="work-dispatch-actions">
+                            {isActive && (
+                              <button
+                                type="button"
+                                className="work-dispatch-cancel"
+                                disabled={pending === `work-cancel-${dispatch.id}`}
+                                onClick={() => void cancelWorkDispatch(dispatch.id)}
+                              >
+                                {pending === `work-cancel-${dispatch.id}` ? t('workCancelling') : t('workCancel')}
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="work-dispatch-inspect"
+                              onClick={() => void toggleInspectWorker(dispatch)}
+                            >
+                              {isExpanded ? t('workHideWorker') : t('workInspectWorker')}
+                            </button>
+                          </div>
+                        </header>
+                        <div className="work-dispatch-dir">{dispatch.dir}</div>
+                        <p className="work-dispatch-brief">{dispatch.brief}</p>
+                        {dispatch.source && (
+                          <div className="work-dispatch-source">
+                            <span>{t('workSource')}: </span>
+                            {isHttpUrl(dispatch.source) ? (
+                              <a href={dispatch.source} target="_blank" rel="noreferrer">
+                                {dispatch.source}
+                              </a>
+                            ) : (
+                              <span>{dispatch.source}</span>
+                            )}
+                          </div>
+                        )}
+                        {dispatch.result_summary && (
+                          <p className="work-dispatch-summary">{dispatch.result_summary}</p>
+                        )}
+                        {dispatch.error_detail && dispatch.error_detail !== dispatch.result_summary && (
+                          <p className="work-dispatch-error">{dispatch.error_detail}</p>
+                        )}
+                        {isExpanded && (
+                          <div className="work-dispatch-worker-turns">
+                            {workerTurnsLoadingId === dispatch.id ? (
+                              <p className="quiet-copy">{t('workWorkerTurnsLoading')}</p>
+                            ) : !turns || turns.length === 0 ? (
+                              <p className="quiet-copy">{t('workWorkerTurnsEmpty')}</p>
+                            ) : (
+                              <ul className="work-worker-turn-list">
+                                {turns.map((turn) => (
+                                  <li key={turn.id} className="work-worker-turn-item">
+                                    <div className="work-worker-turn-meta">
+                                      <strong>{t('historyTurnNumber', { number: turn.turnNumber })}</strong>
+                                      <span>{turn.inputTokens} in / {turn.outputTokens} out</span>
+                                    </div>
+                                    {turn.entries.length > 0 && (
+                                      <ul className="work-worker-entry-list">
+                                        {turn.entries.map((entry, idx) => (
+                                          <li key={`${turn.id}-${idx}`}>
+                                            <span className="work-entry-kind">{entry.kind}</span>
+                                            <span>{entry.text ?? (typeof entry.input?.name === 'string' ? entry.input.name : '')}</span>
+                                          </li>
+                                        ))}
+                                      </ul>
+                                    )}
+                                  </li>
+                                ))}
+                              </ul>
+                            )}
+                          </div>
+                        )}
+                      </article>
+                    )
+                  })}
+                </div>
+              </section>
+            )}
             {agentMessages.map((message) => (
               <article className={`message ${message.role}`} key={message.id}>
                 <div className="message-meta">
-                  <strong>{message.role === 'user' ? t('you') : activeAgent?.name}</strong>
+                  <strong>
+                    {message.role === 'user'
+                      ? t('you')
+                      : (message.agent_id && activeAgent && message.agent_id !== activeAgent.id
+                        ? t('workWorkerLabel')
+                        : activeAgent?.name)}
+                  </strong>
                   <span>#{message.seq}</span>
                   <time dateTime={message.created_at}>{formatTime(message.created_at)}</time>
                 </div>
@@ -2148,6 +2439,37 @@ export function LocalApp() {
               <div className="settings-callouts">
                 <p>{t('productShellTaskHint')}</p>
                 <p>{t('productShellCustomizeHint')}</p>
+              </div>
+            </article>
+
+            <article className="settings-panel" aria-labelledby="default-assistant-title">
+              <header>
+                <h2 id="default-assistant-title">{t('defaultAssistantTitle')}</h2>
+                <p>{t('defaultAssistantDescription')}</p>
+              </header>
+              <div className="settings-assistant-row">
+                <LocalSelect
+                  id="default-assistant-select"
+                  ariaLabel={t('defaultAssistantTitle')}
+                  value={assistantAgentId ?? ''}
+                  options={agents.map((agent) => ({
+                    value: agent.id,
+                    label: `@${agent.name}`,
+                    meta: agent.runtime,
+                  }))}
+                  onChange={(value) => void updateAssistantSetting(value || null)}
+                  placeholder={t('defaultAssistantNone')}
+                  disabled={pending === 'assistant-setting' || agents.length === 0}
+                />
+                {assistantAgentId && (
+                  <button
+                    type="button"
+                    disabled={pending === 'assistant-setting'}
+                    onClick={() => void updateAssistantSetting(null)}
+                  >
+                    {t('defaultAssistantClear')}
+                  </button>
+                )}
               </div>
             </article>
 

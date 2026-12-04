@@ -328,6 +328,60 @@ impl ToolBackend for HttpToolBackend {
                 self.request_json("POST", &self.agent_path("/working/clear"), Some(&json!({})))
             }
             "doctor_machine" => self.request_json("GET", &self.agent_path("/doctor"), None),
+            "work_dispatch" => {
+                let mut body = serde_json::Map::new();
+                body.insert(
+                    "runtime".to_owned(),
+                    Value::String(required_string(&arguments, "runtime")?),
+                );
+                body.insert(
+                    "dir".to_owned(),
+                    Value::String(required_string(&arguments, "dir")?),
+                );
+                body.insert(
+                    "brief".to_owned(),
+                    Value::String(required_string(&arguments, "brief")?),
+                );
+                copy_optional(&arguments, &mut body, "source", &[]);
+                copy_optional(&arguments, &mut body, "model", &[]);
+                copy_optional(
+                    &arguments,
+                    &mut body,
+                    "permission_mode",
+                    &["permissionMode"],
+                );
+                self.request_json(
+                    "POST",
+                    &self.agent_path("/work/dispatch"),
+                    Some(&Value::Object(body)),
+                )
+            }
+            "work_list" => {
+                let mut query = url::form_urlencoded::Serializer::new(String::new());
+                append_optional_query(&arguments, &mut query, "status", &[]);
+                if let Some(limit) = optional_i64(&arguments, "limit") {
+                    query.append_pair("limit", &limit.clamp(1, 200).to_string());
+                }
+                let query = query.finish();
+                let suffix = if query.is_empty() {
+                    String::new()
+                } else {
+                    format!("?{query}")
+                };
+                self.request_json(
+                    "GET",
+                    &format!("{}{}", self.agent_path("/work"), suffix),
+                    None,
+                )
+            }
+            "work_cancel" => {
+                let id = required_string_alias(&arguments, "id", &["dispatch_id", "dispatchId"])?;
+                self.request_json(
+                    "POST",
+                    &self.agent_path(&format!("/work/{id}/cancel")),
+                    Some(&json!({})),
+                )
+            }
             "channel_list" => {
                 let mut query = url::form_urlencoded::Serializer::new(String::new());
                 append_optional_query(&arguments, &mut query, "scope", &[]);
@@ -692,6 +746,9 @@ fn parse_action(args: &[String]) -> Result<(String, &'static str, Value), Bridge
             "self.get_working_state" => Ok((args[0].clone(), "get_working_state", payload)),
             "self.clear_working_state" => Ok((args[0].clone(), "clear_working_state", payload)),
             "doctor.run" => Ok(("doctor.run".to_owned(), "doctor_machine", payload)),
+            "work.dispatch" => Ok(("work.dispatch".to_owned(), "work_dispatch", payload)),
+            "work.list" => Ok(("work.list".to_owned(), "work_list", payload)),
+            "work.cancel" => Ok(("work.cancel".to_owned(), "work_cancel", payload)),
             other => Err(BridgeError::Config(format!("unsupported action: {other}"))),
         };
     }
@@ -914,6 +971,33 @@ fn parse_action(args: &[String]) -> Result<(String, &'static str, Value), Bridge
             json!({}),
         )),
         ("doctor", "run") => Ok(("doctor.run".to_owned(), "doctor_machine", json!({}))),
+        ("work", "dispatch") => Ok((
+            "work.dispatch".to_owned(),
+            "work_dispatch",
+            json!({
+                "runtime": required_flag(rest, "--runtime")?,
+                "dir": required_flag(rest, "--dir")?,
+                "brief": required_flag(rest, "--brief")?,
+                "source": flag_value(rest, "--source"),
+                "model": flag_value(rest, "--model"),
+                "permission_mode": flag_value(rest, "--permission-mode")
+            }),
+        )),
+        ("work", "list") => Ok((
+            "work.list".to_owned(),
+            "work_list",
+            json!({
+                "status": flag_value(rest, "--status"),
+                "limit": numeric_flag(rest, "--limit")
+            }),
+        )),
+        ("work", "cancel") => Ok((
+            "work.cancel".to_owned(),
+            "work_cancel",
+            json!({
+                "id": required_flag(rest, "--id")?
+            }),
+        )),
         _ => Err(BridgeError::Config(format!(
             "unsupported action: {domain}.{verb}"
         ))),
@@ -1210,6 +1294,44 @@ fn tool_definitions() -> Vec<Value> {
             "doctor_machine",
             "Run a read-only machine, user, Runtime, Skill, MCP, and instruction-context health check.",
             json!({"type": "object", "properties": {}}),
+        ),
+        tool(
+            "work_dispatch",
+            "Asynchronously dispatch coding or repository work to a hidden runtime worker (e.g. codex, claude, grok) in an external directory. Returns the dispatch id immediately; the worker's concise result will be delivered back into your direct chat when finished.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "runtime": {"type": "string", "description": "Target runtime key, e.g. codex, claude, grok."},
+                    "dir": {"type": "string", "description": "Absolute path to an existing directory (usually a repository)."},
+                    "brief": {"type": "string", "description": "Self-contained task instructions for the worker."},
+                    "source": {"type": "string", "description": "Optional opaque source reference (title or URL) kept alongside the dispatch."},
+                    "model": {"type": "string", "description": "Optional runtime model override."},
+                    "permission_mode": {"type": "string", "enum": ["accept_edits", "read_only"], "description": "Permission ceiling for the worker (default accept_edits; bypass is rejected)."}
+                },
+                "required": ["runtime", "dir", "brief"]
+            }),
+        ),
+        tool(
+            "work_list",
+            "List asynchronous work dispatches created by this agent.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "status": {"type": "string", "enum": ["queued", "running", "done", "failed", "cancelled", "all"]},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 200}
+                }
+            }),
+        ),
+        tool(
+            "work_cancel",
+            "Cancel a queued or running work dispatch created by this agent.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string", "description": "Work dispatch UUID to cancel."}
+                },
+                "required": ["id"]
+            }),
         ),
     ]
 }
@@ -1937,5 +2059,80 @@ mod tests {
             http_authority(&ipv4, 8090).expect("IPv4 authority"),
             "127.0.0.1:8090"
         );
+    }
+
+    #[test]
+    fn work_actions_parse_and_route_to_work_endpoints() {
+        let backend = FakeBackend::default();
+        let dispatch_out = run_action(
+            &backend,
+            &[
+                "work".to_owned(),
+                "dispatch".to_owned(),
+                "--runtime".to_owned(),
+                "codex".to_owned(),
+                "--dir".to_owned(),
+                "/tmp/repo".to_owned(),
+                "--brief".to_owned(),
+                "fix tests".to_owned(),
+                "--source".to_owned(),
+                "https://example.com/item/1".to_owned(),
+            ],
+        );
+        assert_eq!(dispatch_out["ok"], true);
+        assert_eq!(dispatch_out["action"], "work.dispatch");
+
+        let list_out = run_action(
+            &backend,
+            &[
+                "work".to_owned(),
+                "list".to_owned(),
+                "--status".to_owned(),
+                "running".to_owned(),
+            ],
+        );
+        assert_eq!(list_out["ok"], true);
+        assert_eq!(list_out["action"], "work.list");
+
+        let cancel_out = run_action(
+            &backend,
+            &[
+                "work".to_owned(),
+                "cancel".to_owned(),
+                "--id".to_owned(),
+                "disp-1".to_owned(),
+            ],
+        );
+        assert_eq!(cancel_out["ok"], true);
+        assert_eq!(cancel_out["action"], "work.cancel");
+
+        let calls = backend.calls.lock().expect("calls");
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0].0, "work_dispatch");
+        assert_eq!(calls[0].1["runtime"], "codex");
+        assert_eq!(calls[0].1["dir"], "/tmp/repo");
+        assert_eq!(calls[0].1["brief"], "fix tests");
+        assert_eq!(calls[0].1["source"], "https://example.com/item/1");
+        assert_eq!(calls[1].0, "work_list");
+        assert_eq!(calls[1].1["status"], "running");
+        assert_eq!(calls[2].0, "work_cancel");
+        assert_eq!(calls[2].1["id"], "disp-1");
+
+        let (address, server) = serve_one_json(json!({"id": "d-1", "status": "queued"}));
+        let http = HttpToolBackend::new(BridgeConfig {
+            agent_id: "assistant-1".to_owned(),
+            server_url: format!("http://{address}"),
+            auth_token: "tok".to_owned(),
+        })
+        .expect("http backend");
+        let resp = http
+            .call_tool(
+                "work_dispatch",
+                &json!({"runtime": "codex", "dir": "/tmp/repo", "brief": "hello"}),
+            )
+            .expect("work_dispatch call");
+        assert_eq!(resp["status"], "queued");
+        let raw_req = server.join().expect("server thread");
+        assert!(raw_req.starts_with("POST /api/bridge/agents/assistant-1/work/dispatch HTTP/1.1\r\n"));
     }
 }
