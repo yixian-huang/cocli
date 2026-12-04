@@ -1006,8 +1006,20 @@ textarea:focus-visible {
   gap: var(--space-1);
 }
 
-.subject-group {
+.subject-group-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
   margin-top: var(--space-3);
+}
+
+.subject-group-row:first-child {
+  margin-top: 0;
+}
+
+.subject-group {
+  flex: 1;
+  min-width: 0;
   border: 0;
   padding: 6px 10px;
   background: transparent;
@@ -1019,12 +1031,30 @@ textarea:focus-visible {
   text-transform: none;
 }
 
-.subject-group:first-child {
-  margin-top: 0;
-}
-
 .subject-group.active {
   color: var(--accent);
+}
+
+.rail-create-toggle {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--quiet);
+}
+
+.rail-create-toggle:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.rail-create-toggle[aria-expanded="true"] {
+  background: var(--surface-active);
+  color: var(--text);
 }
 
 .subject-list > button:not(.subject-group) {

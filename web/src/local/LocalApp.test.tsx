@@ -1810,6 +1810,7 @@ describe('LocalApp', () => {
     expect(screen.queryByRole('heading', { name: /^Tasks$/ })).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /^Tasks$/ })).not.toBeInTheDocument()
 
+    fireEvent.click(screen.getByRole('button', { name: 'New channel' }))
     const createChannelForm = screen.getByRole('textbox', { name: 'New channel' }).closest('form')
     expect(createChannelForm).not.toBeNull()
     expect(within(createChannelForm as HTMLElement).getByRole('textbox', { name: 'New channel' })).toBeInTheDocument()
@@ -1882,6 +1883,9 @@ describe('LocalApp', () => {
     expect(screen.getByRole('heading', { name: 'Start with a Channel or Agent' })).toBeInTheDocument()
     await addRunningAgent()
     fireEvent.click(screen.getByRole('button', { name: /^Conversation$/ }))
+    expect(screen.queryByRole('heading', { name: 'Start with a Channel or Agent' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('textbox', { name: 'New channel' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('heading', { name: 'Create persistent Agent' })).not.toBeInTheDocument()
 
     fireEvent.change(screen.getByLabelText('Message in #product-loop'), {
       target: { value: 'Ship the loop' },
@@ -1891,6 +1895,10 @@ describe('LocalApp', () => {
     expect(await screen.findByText('echo: Ship the loop')).toBeInTheDocument()
     await waitFor(() => expect(screen.getByText('Ship the loop')).toBeInTheDocument())
     expect(screen.queryByRole('heading', { name: 'Start with a Channel or Agent' })).not.toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: 'New channel' }))
+    expect(screen.getByRole('textbox', { name: 'New channel' })).toBeInTheDocument()
+    expect(screen.queryByRole('textbox', { name: 'Goal' })).not.toBeInTheDocument()
   })
 
   it('opens direct Agent conversation as the default Agent view', async () => {

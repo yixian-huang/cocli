@@ -20,6 +20,7 @@ import {
   Moon,
   Network,
   PackageOpen,
+  Plus,
   Search,
   Sun,
   Users,
@@ -71,6 +72,8 @@ type WorkspaceView =
   | 'skills'
   | 'mcp'
   | 'settings'
+
+type RailCreate = 'auto' | 'channel' | 'agent' | 'none'
 
 function isAgentWorkspaceView(view: WorkspaceView): boolean {
   return view === 'agent'
@@ -210,6 +213,7 @@ export function LocalApp() {
   const [runtimeName, setRuntimeName] = useState('')
   const [model, setModel] = useState('')
   const [draft, setDraft] = useState('')
+  const [railCreate, setRailCreate] = useState<RailCreate>('auto')
   const [loading, setLoading] = useState(true)
   const [messagesLoading, setMessagesLoading] = useState(false)
   const [pending, setPending] = useState<string | null>(null)
@@ -632,6 +636,14 @@ export function LocalApp() {
   }, [agentMessages, agentLiveTurns])
 
   useEffect(() => {
+    if (railCreate === 'channel') {
+      document.getElementById('channel-name')?.focus()
+    } else if (railCreate === 'agent') {
+      document.getElementById('standalone-agent-name')?.focus()
+    }
+  }, [railCreate])
+
+  useEffect(() => {
     if (workspaceView !== 'chat' || !pendingMessageId) return
     const target = document.getElementById(`local-message-${pendingMessageId}`)
     if (!target) return
@@ -662,6 +674,7 @@ export function LocalApp() {
       setActiveChannelId(channel.id)
       setChannelName('')
       setChannelDescription('')
+      setRailCreate('auto')
     } catch (nextError) {
       setError(errorMessage(nextError))
     } finally {
@@ -715,6 +728,7 @@ export function LocalApp() {
       setAgentName('')
       setAgentDescription('')
       setAgentInstructions('')
+      setRailCreate('auto')
       if (!channelIdToJoin) setWorkspaceView('agent')
     } catch (nextError) {
       setError(errorMessage(nextError))
@@ -1028,17 +1042,21 @@ export function LocalApp() {
     { count: channelAgents.length },
   )
   const onboardingSteps = [
-    { done: Boolean(activeChannel), label: t('onboardingChannel') },
-    { done: channelAgents.length > 0, label: t('onboardingAgent') },
+    { done: channels.length > 0, label: t('onboardingChannel') },
+    { done: agents.length > 0, label: t('onboardingAgent') },
     { done: messages.some((message) => message.role === 'user'), label: t('onboardingMessage') },
   ]
-  const showOnboarding = !onboardingSteps.every((step) => step.done)
+  const showOnboarding = channels.length === 0 || agents.length === 0
   const showRuntimeHint = installedRuntimes.length === 0
   const customizeChrome = productMode === 'customize'
   const shellView: WorkspaceView =
     !customizeChrome && (workspaceView === 'skills' || workspaceView === 'mcp')
       ? 'agent'
       : workspaceView
+  const channelCreateOpen = railCreate === 'channel'
+    || (railCreate === 'auto' && channels.length === 0)
+  const agentCreateOpen = shellView !== 'members'
+    && (railCreate === 'agent' || (railCreate === 'auto' && channels.length > 0 && agents.length === 0))
   const primarySection: 'channels' | 'agents' | 'settings' =
     shellView === 'settings'
       ? 'settings'
@@ -1290,16 +1308,30 @@ export function LocalApp() {
               <span>{agents.length + channels.length}</span>
             </div>
             <nav className="subject-list" aria-label={t('subjectsNav')}>
-              <button
-                type="button"
-                className={`subject-group${primarySection === 'agents' ? ' active' : ''}`}
-                onClick={() => {
-                  if (agents[0]) openAgentChat(agents[0].id)
-                  else setWorkspaceView('agent')
-                }}
-              >
-                {t('agents')}
-              </button>
+              <div className="subject-group-row">
+                <button
+                  type="button"
+                  className={`subject-group${primarySection === 'agents' ? ' active' : ''}`}
+                  onClick={() => {
+                    if (agents[0]) openAgentChat(agents[0].id)
+                    else setWorkspaceView('agent')
+                  }}
+                >
+                  {t('agents')}
+                </button>
+                {shellView !== 'members' && (
+                  <button
+                    type="button"
+                    className="rail-create-toggle"
+                    aria-label={t('createStandaloneAgent')}
+                    aria-expanded={agentCreateOpen}
+                    aria-controls="rail-agent-create"
+                    onClick={() => setRailCreate(agentCreateOpen ? 'none' : 'agent')}
+                  >
+                    {agentCreateOpen ? <X size={14} aria-hidden="true" /> : <Plus size={14} aria-hidden="true" />}
+                  </button>
+                )}
+              </div>
               {agents.map((agent) => {
                 const receiving = agentReceivesMessages(agent)
                 const live = Boolean(agentLiveTurns[agent.id] || liveTurns[agent.id])
@@ -1324,16 +1356,28 @@ export function LocalApp() {
                   </button>
                 )
               })}
-              <button
-                type="button"
-                className={`subject-group${primarySection === 'channels' ? ' active' : ''}`}
-                onClick={() => {
-                  if (channels[0]) openChannelChat(channels[0].id)
-                  else setWorkspaceView('chat')
-                }}
-              >
-                {t('channels')}
-              </button>
+              <div className="subject-group-row">
+                <button
+                  type="button"
+                  className={`subject-group${primarySection === 'channels' ? ' active' : ''}`}
+                  onClick={() => {
+                    if (channels[0]) openChannelChat(channels[0].id)
+                    else setWorkspaceView('chat')
+                  }}
+                >
+                  {t('channels')}
+                </button>
+                <button
+                  type="button"
+                  className="rail-create-toggle"
+                  aria-label={t('newChannel')}
+                  aria-expanded={channelCreateOpen}
+                  aria-controls="rail-channel-create"
+                  onClick={() => setRailCreate(channelCreateOpen ? 'none' : 'channel')}
+                >
+                  {channelCreateOpen ? <X size={14} aria-hidden="true" /> : <Plus size={14} aria-hidden="true" />}
+                </button>
+              </div>
               {channels.map((channel) => (
                 <button
                   key={channel.id}
@@ -1350,7 +1394,8 @@ export function LocalApp() {
                 <p className="quiet-copy">{t('noChannels')}</p>
               )}
             </nav>
-            <form className="inline-create" onSubmit={createChannel}>
+            {channelCreateOpen && (
+            <form id="rail-channel-create" className="inline-create" onSubmit={createChannel}>
               <label htmlFor="channel-name">{t('newChannel')}</label>
               <input
                 id="channel-name"
@@ -1370,8 +1415,9 @@ export function LocalApp() {
                 {t('add')}
               </button>
             </form>
-            {shellView !== 'members' && (
-            <form className="agent-create" onSubmit={(event) => void createAgent(event, false)}>
+            )}
+            {agentCreateOpen && (
+            <form id="rail-agent-create" className="agent-create" onSubmit={(event) => void createAgent(event, false)}>
               <h3>{t('createStandaloneAgent')}</h3>
               <label htmlFor="standalone-agent-name">{t('name')}</label>
               <input
@@ -1483,6 +1529,11 @@ export function LocalApp() {
               <div className="empty-state">
                 <h2>{t('createChannel')}</h2>
                 <p>{t('createChannelDescription')}</p>
+                <div className="empty-state-actions">
+                  <button type="button" onClick={() => setRailCreate('channel')}>
+                    {t('newChannel')}
+                  </button>
+                </div>
               </div>
             )}
             {activeChannel && messagesLoading && <p className="stream-note">{t('loadingMessages')}</p>}
