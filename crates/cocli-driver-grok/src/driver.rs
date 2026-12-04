@@ -130,6 +130,10 @@ macro_rules! impl_grok_driver_caps {
             caps::encode_stdin(text, session_id, mode)
         }
 
+        fn supports_work_dir(&self) -> bool {
+            caps::supports_work_dir()
+        }
+
         fn supports_turn_cancel(&self) -> bool {
             caps::supports_turn_cancel()
         }
@@ -218,6 +222,7 @@ impl Driver for GrokProcessDriver {
                 resume_session: cfg.resume_session,
                 system_prompt: cfg.system_prompt,
                 initial_prompt: cfg.initial_prompt,
+                permission_mode: cfg.permission_mode,
             },
             cfg.env_vars,
         )

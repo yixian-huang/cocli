@@ -1086,13 +1086,15 @@ pub(super) async fn build_machine_doctor(
     state: &AppState,
     force: bool,
 ) -> Result<MachineDoctorReport, ApiError> {
-    let (skill_result, mcp_result, runtimes) = tokio::join!(
+    let (skill_result, mcp_result, cli_check_result, runtimes) = tokio::join!(
         build_machine_skill_inventory(state, force),
         state.runtime.inspect_mcp(),
+        state.runtime.check_clis(force),
         state.runtime.list(),
     );
     let skills = skill_result?;
     let mcp = mcp_result?;
+    let cli_checks = cli_check_result?;
     let mut findings = Vec::new();
     let mut seen_skill_issues = HashSet::new();
 
@@ -1274,6 +1276,57 @@ pub(super) async fn build_machine_doctor(
         }
     }
 
+    let cli_check_by_runtime: HashMap<String, super::CliCheckEntry> = cli_checks
+        .into_iter()
+        .map(|entry| (entry.runtime.clone(), entry))
+        .collect();
+    for check in cli_check_by_runtime.values() {
+        if let Some(problem) = check.static_problem.as_ref() {
+            if check.installed {
+                findings.push(DoctorFinding {
+                    id: stable_api_fingerprint(&format!(
+                        "runtime|{}|cli_flags_incompatible",
+                        check.runtime
+                    )),
+                    code: "cli_flags_incompatible".to_owned(),
+                    severity: DoctorSeverity::Error,
+                    scope: "machine".to_owned(),
+                    domain: "runtime".to_owned(),
+                    runtime: Some(check.runtime.clone()),
+                    subject: check.binary.clone(),
+                    message: problem.clone(),
+                    evidence: check.missing_flags.clone(),
+                    remediation: Some(
+                        "Update the runtime driver flags or upgrade/downgrade the CLI, then re-run cocli doctor."
+                            .to_owned(),
+                    ),
+                    new_session_required: false,
+                });
+            }
+        } else if check.smoke.status == "failed" && check.smoke.version == check.version {
+            findings.push(DoctorFinding {
+                id: stable_api_fingerprint(&format!("runtime|{}|cli_smoke_failed", check.runtime)),
+                code: "cli_smoke_failed".to_owned(),
+                severity: DoctorSeverity::Error,
+                scope: "runtime".to_owned(),
+                domain: "runtime".to_owned(),
+                runtime: Some(check.runtime.clone()),
+                subject: check.binary.clone(),
+                message: check.blocking_reason.clone().unwrap_or_else(|| {
+                    format!("{} CLI smoke check failed: {}", check.runtime, check.smoke.detail)
+                }),
+                evidence: (!check.smoke.detail.is_empty())
+                    .then(|| vec![check.smoke.detail.clone()])
+                    .unwrap_or_default(),
+                remediation: Some(
+                    "Fix the CLI auth/model/flag configuration and re-run cocli doctor --force."
+                        .to_owned(),
+                ),
+                new_session_required: false,
+            });
+        }
+    }
+
     findings.sort_by(|left, right| {
         doctor_severity_rank(right.severity)
             .cmp(&doctor_severity_rank(left.severity))
@@ -1304,6 +1357,7 @@ pub(super) async fn build_machine_doctor(
             .map(|agent| agent.search_paths.len())
             .sum::<usize>();
     let check_count = runtimes.len()
+        + cli_check_by_runtime.len()
         + skills.agents.len()
         + unique_skills
         + search_path_count
@@ -1316,6 +1370,7 @@ pub(super) async fn build_machine_doctor(
                 .iter()
                 .filter(|finding| finding.runtime.as_deref() == Some(runtime.name.as_str()))
                 .collect();
+            let cli_check = cli_check_by_runtime.get(&runtime.name).cloned();
             let status = if !runtime.installed {
                 "unavailable"
             } else if matching
@@ -1339,6 +1394,7 @@ pub(super) async fn build_machine_doctor(
                 unavailable_reason: runtime.unavailable_reason,
                 status: status.to_owned(),
                 finding_count: matching.len(),
+                cli_check,
             }
         })
         .collect();

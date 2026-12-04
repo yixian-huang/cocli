@@ -154,6 +154,7 @@ fn factory_spawn_errors_with_factory_message() {
     let work = tempfile::tempdir().unwrap();
     let cfg = SpawnConfig {
         working_dir: work.path(),
+        private_dir: work.path(),
         model: "gpt-5",
         mcp_config: None,
         resume_session: None,
@@ -163,6 +164,7 @@ fn factory_spawn_errors_with_factory_message() {
         system_prompt: "",
         initial_prompt: "",
         env_vars: &[],
+        permission_mode: cocli_driver_core::PermissionMode::AcceptEdits,
     };
     match drv.spawn(&cfg) {
         Err(DriverError::Other(msg)) => assert!(msg.contains("factory")),
@@ -450,6 +452,7 @@ fn factory_new_process_returns_per_process_driver() {
     let work = tempfile::tempdir().unwrap();
     let cfg = SpawnConfig {
         working_dir: work.path(),
+        private_dir: work.path(),
         model: "gpt-5",
         mcp_config: None,
         resume_session: None,
@@ -459,6 +462,7 @@ fn factory_new_process_returns_per_process_driver() {
         system_prompt: "",
         initial_prompt: "",
         env_vars: &[],
+        permission_mode: cocli_driver_core::PermissionMode::AcceptEdits,
     };
     let pd = factory.as_process_factory().unwrap().new_process(&cfg);
     assert_eq!(pd.name(), "codex");
@@ -607,10 +611,10 @@ fn codex_initialize_response_triggers_thread_start_write() {
             assert_eq!(v["jsonrpc"], "2.0");
             assert_eq!(v["id"], 2);
             assert_eq!(v["method"], "thread/start");
-            assert_eq!(v["params"]["sandbox"], "danger-full-access");
+            assert_eq!(v["params"]["sandbox"], "workspace-write");
             assert_eq!(v["params"]["approvalPolicy"], "never");
             assert_eq!(v["params"]["cwd"], tmp.path().to_string_lossy().as_ref());
-            assert_eq!(v["params"]["baseInstructions"], "you are codex");
+            assert_eq!(v["params"]["developerInstructions"], "you are codex");
             assert_eq!(v["params"]["model"], "gpt-5");
         }
         other => panic!("expected DriverEvent::Write, got {other:?}"),
@@ -682,7 +686,7 @@ fn codex_thread_resume_error_falls_back_to_thread_start() {
             let v: serde_json::Value = serde_json::from_str(data).unwrap();
             assert_eq!(v["method"], "thread/start");
             assert_eq!(v["id"], 2);
-            assert_eq!(v["params"]["baseInstructions"], "resume me");
+            assert_eq!(v["params"]["developerInstructions"], "resume me");
         }
         other => panic!("expected fallback thread/start Write, got {other:?}"),
     }

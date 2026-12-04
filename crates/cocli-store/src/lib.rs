@@ -54,7 +54,7 @@ pub use workspace::{
 };
 
 /// Latest SQLite schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: i64 = 21;
+pub const CURRENT_SCHEMA_VERSION: i64 = 22;
 
 /// Errors returned by the local SQLite store.
 #[derive(Debug, thiserror::Error)]
@@ -465,6 +465,10 @@ impl ProductMode {
     }
 }
 
+fn default_agent_permission_mode() -> String {
+    "accept_edits".to_owned()
+}
+
 /// A configured local agent.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Agent {
@@ -485,6 +489,12 @@ pub struct Agent {
     pub runtime: String,
     /// Optional runtime model identifier.
     pub model: Option<String>,
+    /// Optional external working directory (absolute path) separated from the agent's private workspace.
+    #[serde(default)]
+    pub work_dir: Option<String>,
+    /// Execution permission ceiling (`accept_edits`, `read_only`, `bypass`).
+    #[serde(default = "default_agent_permission_mode")]
+    pub permission_mode: String,
     /// Current delivery status.
     pub status: AgentStatus,
     /// Persistent identity lifecycle status.
@@ -505,6 +515,8 @@ struct AgentRow {
     instructions: Option<String>,
     runtime: String,
     model: Option<String>,
+    work_dir: Option<String>,
+    permission_mode: String,
     status: String,
     lifecycle_status: String,
     created_by_agent_id: Option<Uuid>,
@@ -524,6 +536,8 @@ impl TryFrom<AgentRow> for Agent {
             instructions: row.instructions,
             runtime: row.runtime,
             model: row.model,
+            work_dir: row.work_dir,
+            permission_mode: row.permission_mode,
             status: AgentStatus::parse(row.status)?,
             lifecycle_status: AgentLifecycleStatus::parse(row.lifecycle_status)?,
             created_by_agent_id: row.created_by_agent_id,
@@ -1309,6 +1323,8 @@ impl Store {
             instructions: None,
             runtime: runtime.to_owned(),
             model: model.map(str::to_owned),
+            work_dir: None,
+            permission_mode: default_agent_permission_mode(),
             status,
             lifecycle_status: AgentLifecycleStatus::Active,
             created_by_agent_id: None,
@@ -1318,9 +1334,9 @@ impl Store {
         let mut transaction = self.pool.begin().await?;
         query(
             "INSERT INTO agents \
-             (id, channel_id, name, description, instructions, runtime, model, status, lifecycle_status, \
+             (id, channel_id, name, description, instructions, runtime, model, work_dir, permission_mode, status, lifecycle_status, \
               created_by_agent_id, created_by_channel_id, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(agent.id)
         .bind(agent.channel_id)
@@ -1329,6 +1345,8 @@ impl Store {
         .bind(&agent.instructions)
         .bind(&agent.runtime)
         .bind(&agent.model)
+        .bind(&agent.work_dir)
+        .bind(&agent.permission_mode)
         .bind(agent.status.as_str())
         .bind(agent.lifecycle_status.as_str())
         .bind(agent.created_by_agent_id)
@@ -1377,6 +1395,8 @@ impl Store {
             instructions: None,
             runtime: runtime.to_owned(),
             model: model.map(str::to_owned),
+            work_dir: None,
+            permission_mode: default_agent_permission_mode(),
             status,
             lifecycle_status: AgentLifecycleStatus::Active,
             created_by_agent_id,
@@ -1398,9 +1418,9 @@ impl Store {
         .await?;
         query(
             "INSERT INTO agents \
-             (id, channel_id, name, description, instructions, runtime, model, status, lifecycle_status, \
+             (id, channel_id, name, description, instructions, runtime, model, work_dir, permission_mode, status, lifecycle_status, \
               created_by_agent_id, created_by_channel_id, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(agent.id)
         .bind(agent.channel_id)
@@ -1409,6 +1429,8 @@ impl Store {
         .bind(&agent.instructions)
         .bind(&agent.runtime)
         .bind(&agent.model)
+        .bind(&agent.work_dir)
+        .bind(&agent.permission_mode)
         .bind(agent.status.as_str())
         .bind(agent.lifecycle_status.as_str())
         .bind(agent.created_by_agent_id)
@@ -1452,6 +1474,26 @@ impl Store {
         query("UPDATE agents SET description = ?, instructions = ? WHERE id = ?")
             .bind(description)
             .bind(instructions)
+            .bind(agent_id)
+            .execute(&self.pool)
+            .await?;
+        self.get_agent(agent_id).await
+    }
+
+    /// Updates optional external working directory and permission ceiling for an agent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the update or follow-up query fails.
+    pub async fn set_agent_execution_config(
+        &self,
+        agent_id: Uuid,
+        work_dir: Option<&str>,
+        permission_mode: &str,
+    ) -> Result<Option<Agent>, StoreError> {
+        query("UPDATE agents SET work_dir = ?, permission_mode = ? WHERE id = ?")
+            .bind(work_dir)
+            .bind(permission_mode)
             .bind(agent_id)
             .execute(&self.pool)
             .await?;
@@ -1563,7 +1605,7 @@ impl Store {
     /// Returns [`StoreError`] when the query or persisted enum decoding fails.
     pub async fn list_agents(&self) -> Result<Vec<Agent>, StoreError> {
         let rows = query(
-            "SELECT id, channel_id, name, description, instructions, runtime, model, status, lifecycle_status, \
+            "SELECT id, channel_id, name, description, instructions, runtime, model, work_dir, permission_mode, status, lifecycle_status, \
              created_by_agent_id, created_by_channel_id, created_at \
              FROM agents ORDER BY created_at, id",
         )
@@ -1583,7 +1625,7 @@ impl Store {
     pub async fn list_channel_agents(&self, channel_id: Uuid) -> Result<Vec<Agent>, StoreError> {
         let rows = query(
             "SELECT agents.id, agents.channel_id, agents.name, agents.description, \
-             agents.instructions, agents.runtime, agents.model, \
+             agents.instructions, agents.runtime, agents.model, agents.work_dir, agents.permission_mode, \
              agents.status, agents.lifecycle_status, agents.created_by_agent_id, \
              agents.created_by_channel_id, agents.created_at \
              FROM agents INNER JOIN channel_agents ON channel_agents.agent_id = agents.id \
@@ -2329,7 +2371,7 @@ impl Store {
     /// Returns [`StoreError`] when the query or persisted enum decoding fails.
     pub async fn get_agent(&self, agent_id: Uuid) -> Result<Option<Agent>, StoreError> {
         let row = query(
-            "SELECT id, channel_id, name, description, instructions, runtime, model, status, lifecycle_status, \
+            "SELECT id, channel_id, name, description, instructions, runtime, model, work_dir, permission_mode, status, lifecycle_status, \
              created_by_agent_id, created_by_channel_id, created_at \
              FROM agents WHERE id = ?",
         )
@@ -4040,6 +4082,11 @@ async fn apply_schema(pool: &SqlitePool) -> Result<(), sqlx_core::Error> {
             "delivery_accepted",
             include_str!("../migrations/0021_delivery_accepted.sql"),
         ),
+        (
+            22,
+            "agent_work_dir_and_permission_mode",
+            include_str!("../migrations/0022_agent_work_dir_and_permission_mode.sql"),
+        ),
     ] {
         let applied_name: Option<String> =
             query_scalar("SELECT name FROM cocli_schema_migrations WHERE version = ?")
@@ -4292,6 +4339,8 @@ fn agent_row_from_sqlite(row: SqliteRow) -> Result<AgentRow, StoreError> {
         instructions: row.try_get("instructions")?,
         runtime: row.try_get("runtime")?,
         model: row.try_get("model")?,
+        work_dir: row.try_get("work_dir")?,
+        permission_mode: row.try_get("permission_mode")?,
         status: row.try_get("status")?,
         lifecycle_status: row.try_get("lifecycle_status")?,
         created_by_agent_id: row.try_get("created_by_agent_id")?,

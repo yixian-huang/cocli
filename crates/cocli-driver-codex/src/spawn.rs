@@ -33,19 +33,10 @@ pub struct SpawnContext<'a> {
 
 /// Build the codex CLI `Command` for `app-server --listen stdio://`.
 ///
-/// Also writes `AGENTS.md` at the workspace root when
-/// `system_prompt` is non-empty.
+/// System instructions are passed via JSON-RPC `thread/start`
+/// (`developerInstructions`), never by writing `AGENTS.md` into `working_dir`,
+/// so external git repositories stay completely clean.
 pub fn spawn_codex(ctx: &SpawnContext) -> std::io::Result<Child> {
-    if !ctx.system_prompt.is_empty() {
-        let path = ctx.working_dir.join("AGENTS.md");
-        std::fs::write(&path, ctx.system_prompt)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))?;
-        }
-    }
-
     let mut cmd = Command::new(ctx.codex_binary);
     cmd.current_dir(ctx.working_dir);
     cmd.arg("app-server").arg("--listen").arg("stdio://");

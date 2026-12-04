@@ -76,9 +76,11 @@ const LEGACY_SKILL_MIGRATIONS: [(i64, &str, &str); 3] = [
 
 /// Columns later migrations add to pre-governance tables. A 0012 fixture must
 /// not have them, or re-running those migrations fails on duplicate columns.
-const POST_GOVERNANCE_COLUMNS: [(&str, &str); 2] = [
+const POST_GOVERNANCE_COLUMNS: [(&str, &str); 4] = [
     ("cocli_installation", "product_mode"),
     ("delivery_queue", "accepted_at"),
+    ("agents", "work_dir"),
+    ("agents", "permission_mode"),
 ];
 
 const GOVERNANCE_TABLES: [&str; 20] = [

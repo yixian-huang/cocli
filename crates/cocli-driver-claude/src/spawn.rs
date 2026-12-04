@@ -4,11 +4,18 @@
 //! each user turn is written as one JSON line on stdin and output arrives as
 //! newline-delimited stream-json.
 
+use cocli_driver_core::types::PermissionMode;
 use tokio::process::{Child, Command};
 
 pub struct SpawnContext<'a> {
     pub claude_binary: &'a std::path::Path,
     pub working_dir: &'a std::path::Path,
+    /// Agent-private state directory. When distinct from `working_dir`, passed
+    /// via `--add-dir` so Claude can read cocli memory/skills without writing
+    /// any files into `working_dir`.
+    pub private_dir: &'a std::path::Path,
+    /// Optional settings JSON path passed via `--settings`.
+    pub settings_file: Option<&'a std::path::Path>,
     pub model: &'a str,
     /// Path to `.mcp-config.json` written by the caller (bridge config).
     /// `None` skips the `--mcp-config` flag (parity with Go `NoBridge=true`).
@@ -16,15 +23,15 @@ pub struct SpawnContext<'a> {
     /// Existing claude `session_id` for `--resume`. `None` starts a fresh
     /// session.
     pub resume_session: Option<&'a str>,
-    /// Persistent platform contract. Used as the prompt fallback for wake
-    /// respawns, where the actor passes the wake notification in
-    /// `SpawnConfig.system_prompt`.
+    /// Persistent platform contract passed via `--append-system-prompt`.
     pub system_prompt: &'a str,
     /// Per-spawn user prompt. Preferred over `system_prompt` on initial start.
     pub initial_prompt: &'a str,
     /// Per-agent env vars to set on the child Command. Empty slice means
     /// claude inherits the parent process's environment unchanged.
     pub env_vars: &'a [(String, String)],
+    /// Permission mode ceiling for this session.
+    pub permission_mode: PermissionMode,
 }
 
 pub fn spawn_claude(ctx: &SpawnContext) -> std::io::Result<Child> {
@@ -42,19 +49,45 @@ pub fn spawn_claude(ctx: &SpawnContext) -> std::io::Result<Child> {
 /// Build the claude CLI argument vector (pure, no spawn) so the persistent
 /// contract is unit-testable.
 pub fn build_spawn_args(ctx: &SpawnContext) -> Vec<String> {
-    let mut args = vec![
-        "--print".to_string(),
-        "--allow-dangerously-skip-permissions".to_string(),
-        "--dangerously-skip-permissions".to_string(),
-        "--verbose".to_string(),
-        "--permission-mode".to_string(),
-        "bypassPermissions".to_string(),
+    let mut args = vec!["--print".to_string()];
+    match ctx.permission_mode {
+        PermissionMode::AcceptEdits => {
+            args.push("--verbose".to_string());
+            args.push("--permission-mode".to_string());
+            args.push("acceptEdits".to_string());
+        }
+        PermissionMode::ReadOnly => {
+            args.push("--verbose".to_string());
+            args.push("--permission-mode".to_string());
+            args.push("plan".to_string());
+        }
+        PermissionMode::Bypass => {
+            args.push("--allow-dangerously-skip-permissions".to_string());
+            args.push("--dangerously-skip-permissions".to_string());
+            args.push("--verbose".to_string());
+            args.push("--permission-mode".to_string());
+            args.push("bypassPermissions".to_string());
+        }
+    }
+    args.extend([
         "--output-format".to_string(),
         "stream-json".to_string(),
         "--input-format".to_string(),
         "stream-json".to_string(),
         "--include-partial-messages".to_string(),
-    ];
+    ]);
+    if !ctx.system_prompt.is_empty() {
+        args.push("--append-system-prompt".to_string());
+        args.push(ctx.system_prompt.to_string());
+    }
+    if ctx.private_dir != ctx.working_dir {
+        args.push("--add-dir".to_string());
+        args.push(ctx.private_dir.to_string_lossy().to_string());
+    }
+    if let Some(settings) = ctx.settings_file {
+        args.push("--settings".to_string());
+        args.push(settings.to_string_lossy().to_string());
+    }
     if !ctx.model.is_empty() {
         args.push("--model".to_string());
         args.push(ctx.model.to_string());

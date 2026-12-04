@@ -133,6 +133,35 @@ pub struct DoctorScopeSummary {
     pub info_count: usize,
 }
 
+/// Cached Layer-2 CLI smoke check record keyed by CLI version.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CliSmokeRecord {
+    /// `ok`, `failed`, `skipped`, or `not_run`.
+    pub status: String,
+    pub version: String,
+    pub checked_at: String,
+    pub detail: String,
+}
+
+/// Two-layer CLI check result (Layer 1: static `--help` flags; Layer 2: cached real smoke turn).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CliCheckEntry {
+    pub runtime: String,
+    pub installed: bool,
+    pub binary: Option<String>,
+    pub version: String,
+    pub static_ok: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_flags: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub static_problem: Option<String>,
+    pub smoke: CliSmokeRecord,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocking_reason: Option<String>,
+}
+
 /// Runtime availability plus the number of findings attributed to it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -144,6 +173,8 @@ pub struct DoctorRuntime {
     pub unavailable_reason: Option<String>,
     pub status: String,
     pub finding_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cli_check: Option<CliCheckEntry>,
 }
 
 /// Counts and status for one complete unified Doctor run.
@@ -953,6 +984,12 @@ pub trait RuntimeService: Send + Sync {
     /// Returns process-local runtime metrics.
     async fn metrics(&self) -> RuntimeMetricsSnapshot {
         RuntimeMetricsSnapshot::default()
+    }
+
+    /// Runs the two-layer CLI check (static `--help` flags + version-cached real
+    /// smoke turn) for adapted runtimes.
+    async fn check_clis(&self, _force: bool) -> Result<Vec<CliCheckEntry>, RuntimeError> {
+        Ok(Vec::new())
     }
 
     /// Returns a best-effort, read-only MCP inventory across local Runtimes.
@@ -2761,6 +2798,56 @@ struct CreateAgentRequest {
     instructions: Option<String>,
     runtime: String,
     model: Option<String>,
+    #[serde(default)]
+    work_dir: Option<String>,
+    #[serde(default)]
+    permission_mode: Option<String>,
+}
+
+fn validate_agent_execution_config(
+    runtime: &RuntimeInfo,
+    work_dir: Option<&str>,
+    permission_mode: Option<&str>,
+) -> Result<(Option<String>, cocli_driver_core::PermissionMode), ApiError> {
+    let mode = match permission_mode.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => cocli_driver_core::PermissionMode::parse(raw).ok_or_else(|| {
+            ApiError::bad_request(format!(
+                "invalid permission_mode `{raw}`; expected one of: accept_edits, read_only, bypass"
+            ))
+        })?,
+        None => cocli_driver_core::PermissionMode::AcceptEdits,
+    };
+
+    let normalized_work_dir = match work_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            if !runtime.capabilities.iter().any(|cap| cap == "work_dir") {
+                return Err(ApiError::bad_request(format!(
+                    "runtime `{}` does not support external work_dir; refusing to fall back to private workspace",
+                    runtime.name
+                )));
+            }
+            if mode == cocli_driver_core::PermissionMode::Bypass {
+                return Err(ApiError::bad_request(
+                    "permission_mode `bypass` is not allowed when work_dir is set; use `accept_edits` or `read_only`",
+                ));
+            }
+            let path = std::path::Path::new(raw);
+            if !path.is_absolute() {
+                return Err(ApiError::bad_request(format!(
+                    "work_dir must be an absolute path: {raw}"
+                )));
+            }
+            if !path.is_dir() {
+                return Err(ApiError::bad_request(format!(
+                    "work_dir does not exist or is not a directory: {raw}"
+                )));
+            }
+            Some(raw.to_owned())
+        }
+        None => None,
+    };
+
+    Ok((normalized_work_dir, mode))
 }
 
 async fn create_agent(
@@ -2782,6 +2869,11 @@ async fn create_agent(
                 .unwrap_or_else(|| format!("runtime is unavailable: {runtime_name}")),
         ));
     }
+    let (work_dir, permission_mode) = validate_agent_execution_config(
+        runtime,
+        request.work_dir.as_deref(),
+        request.permission_mode.as_deref(),
+    )?;
     let agent = if let Some(channel_id) = request.channel_id {
         require_channel(&state.store, channel_id).await?;
         state
@@ -2814,6 +2906,11 @@ async fn create_agent(
             request.description.as_deref(),
             request.instructions.as_deref(),
         )
+        .await?
+        .ok_or_else(|| ApiError::not_found("agent not found after creation"))?;
+    let agent = state
+        .store
+        .set_agent_execution_config(agent.id, work_dir.as_deref(), permission_mode.as_str())
         .await?
         .ok_or_else(|| ApiError::not_found("agent not found after creation"))?;
     if let Err(error) = state.store.ensure_agent_bridge_token(agent.id).await {

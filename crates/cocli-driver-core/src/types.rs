@@ -3,10 +3,54 @@
 use std::path::Path;
 use std::path::PathBuf;
 
+/// Execution permission ceiling for a runtime session or dispatched work item.
+///
+/// Defaults to [`PermissionMode::AcceptEdits`] so work against external
+/// repositories never silently escalates to full bypass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionMode {
+    /// Workspace-scoped edits allowed without full permission bypass.
+    #[default]
+    AcceptEdits,
+    /// Read-only / plan-only inspection.
+    ReadOnly,
+    /// Full permission bypass (explicit opt-in only; never default).
+    Bypass,
+}
+
+impl PermissionMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AcceptEdits => "accept_edits",
+            Self::ReadOnly => "read_only",
+            Self::Bypass => "bypass",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "accept_edits" | "acceptedits" | "workspace-write" | "workspace_write" => {
+                Some(Self::AcceptEdits)
+            }
+            "read_only" | "readonly" | "read-only" | "plan" => Some(Self::ReadOnly),
+            "bypass" | "bypass_permissions" | "bypasspermissions" | "danger-full-access" => {
+                Some(Self::Bypass)
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Per-spawn configuration passed to [`crate::Driver::spawn`] and
 /// [`crate::ProcessFactory::new_process`].
 pub struct SpawnConfig<'a> {
+    /// Effective subprocess working directory (either the agent's private
+    /// workspace or an external repository `work_dir`).
     pub working_dir: &'a Path,
+    /// Agent-private state directory for bridge config, settings, and memory
+    /// mirrors. Never writes into an external `working_dir`.
+    pub private_dir: &'a Path,
     pub model: &'a str,
     pub mcp_config: Option<&'a Path>,
     pub resume_session: Option<&'a str>,
@@ -16,6 +60,7 @@ pub struct SpawnConfig<'a> {
     pub system_prompt: &'a str,
     pub initial_prompt: &'a str,
     pub env_vars: &'a [(String, String)],
+    pub permission_mode: PermissionMode,
 }
 
 /// Narrow per-driver view of agent configuration. Keeping this type in core

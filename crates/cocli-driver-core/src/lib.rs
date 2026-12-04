@@ -65,6 +65,6 @@ pub use subtraits::{
 };
 pub use types::{
     normalize_turn_status, BusyDeliveryMode, DriverAgentConfig, EnvPropagation, ExitCodeClass,
-    GcStats, MessageMode, NativeSkill, NativeSkillIssue, NativeSkillProbe, PlatformActionTransport,
-    SkillCompatibility, SkillDiscoveryEvidence, SpawnConfig, TurnStatus,
+    GcStats, MessageMode, NativeSkill, NativeSkillIssue, NativeSkillProbe, PermissionMode,
+    PlatformActionTransport, SkillCompatibility, SkillDiscoveryEvidence, SpawnConfig, TurnStatus,
 };

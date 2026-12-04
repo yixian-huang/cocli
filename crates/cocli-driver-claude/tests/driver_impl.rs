@@ -221,6 +221,7 @@ async fn claude_spawn_writes_mcp_config_byte_identical_to_phase2a() {
     let drv = ClaudeDriver::new(claude_binary, bridge_binary);
     let cfg = cocli_driver_core::types::SpawnConfig {
         working_dir: work_dir,
+        private_dir: work_dir,
         model: "opus-4-7",
         mcp_config: None, // ClaudeDriver::spawn computes the path internally
         resume_session: None,
@@ -230,6 +231,7 @@ async fn claude_spawn_writes_mcp_config_byte_identical_to_phase2a() {
         system_prompt: "",
         initial_prompt: "",
         env_vars: &[],
+        permission_mode: cocli_driver_core::types::PermissionMode::AcceptEdits,
     };
 
     // spawn may error (we used /usr/bin/true), but .mcp-config.json must
@@ -247,4 +249,43 @@ async fn claude_spawn_writes_mcp_config_byte_identical_to_phase2a() {
         actual_bytes, expected_bytes,
         "ClaudeDriver::spawn must produce byte-identical .mcp-config.json to Phase 2a's bridge-config writer"
     );
+}
+
+#[tokio::test]
+async fn claude_spawn_with_separate_work_dir_never_writes_into_working_dir() {
+    use std::path::PathBuf;
+
+    let repo_dir = tempfile::tempdir().unwrap();
+    let private_dir = tempfile::tempdir().unwrap();
+    let drv = ClaudeDriver::new(
+        PathBuf::from("/usr/bin/true"),
+        PathBuf::from("/opt/cocli/bin/cocli-bridge"),
+    );
+    assert!(drv.supports_work_dir());
+    let cfg = cocli_driver_core::types::SpawnConfig {
+        working_dir: repo_dir.path(),
+        private_dir: private_dir.path(),
+        model: "sonnet",
+        mcp_config: None,
+        resume_session: None,
+        agent_id: "agent-sep",
+        server_url: "http://127.0.0.1:8090",
+        auth_token: "tok",
+        system_prompt: "contract",
+        initial_prompt: "",
+        env_vars: &[],
+        permission_mode: cocli_driver_core::types::PermissionMode::AcceptEdits,
+    };
+    let _ = drv.spawn(&cfg);
+
+    assert!(
+        std::fs::read_dir(repo_dir.path()).unwrap().next().is_none(),
+        "ClaudeDriver::spawn must not create any files in external working_dir"
+    );
+    assert!(private_dir.path().join(".mcp-config.json").is_file());
+    assert!(private_dir
+        .path()
+        .join(".claude")
+        .join("settings.dispatch.json")
+        .is_file());
 }

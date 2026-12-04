@@ -7,8 +7,8 @@ use cocli_driver_core::types::{
 };
 use cocli_driver_core::DriverError;
 
+use crate::encode_stdin_message;
 use crate::usage::{context_window_for_model, grok_home_dir};
-use crate::{encode_stdin_message, write_grok_agents_md};
 
 pub const NAME: &str = "grok";
 pub const MCP_TOOL_PREFIX: &str = "chat__";
@@ -49,11 +49,14 @@ pub fn registry_context_window_tokens() -> Option<u32> {
     ))
 }
 
-pub fn prepare_workspace(work_dir: &Path, system_prompt: &str) -> Result<(), DriverError> {
-    let grok_dir = work_dir.join(".grok");
+pub fn prepare_workspace(private_dir: &Path, _system_prompt: &str) -> Result<(), DriverError> {
+    let grok_dir = private_dir.join(".grok");
     std::fs::create_dir_all(grok_dir).map_err(DriverError::Io)?;
-    write_grok_agents_md(work_dir, system_prompt).map_err(DriverError::Io)?;
     Ok(())
+}
+
+pub fn supports_work_dir() -> bool {
+    true
 }
 
 pub fn skill_search_paths(workspace: &Path) -> Vec<PathBuf> {

@@ -10,6 +10,7 @@
 use std::path::Path;
 
 use cocli_driver_core::prompt_arg;
+use cocli_driver_core::types::PermissionMode;
 use tokio::process::{Child, Command};
 
 /// Inputs that grok's spawn needs that aren't carried directly by
@@ -20,30 +21,25 @@ pub struct SpawnContext<'a> {
     pub working_dir: &'a Path,
     pub model: &'a str,
     pub resume_session: Option<&'a str>,
-    /// Persistent platform contract written to `AGENTS.md`; also used as
+    /// Persistent platform contract passed via `--rules`; also used as
     /// the `-p` fallback only when no initial prompt is supplied.
     pub system_prompt: &'a str,
     /// Per-spawn user prompt for headless mode. When non-empty, this becomes
-    /// the `-p <prompt>` argument while `system_prompt` stays available to
-    /// the workspace contract file.
+    /// the `-p <prompt>` argument while `system_prompt` is passed via `--rules`.
     pub initial_prompt: &'a str,
+    /// Permission mode ceiling for this session.
+    pub permission_mode: PermissionMode,
 }
 
-/// Build the grok `Command`. Flag order (see `grok_args`):
-///   1. (prompt) `-p <initial_prompt>` when non-empty, otherwise
-///      `-p <system_prompt>` when non-empty
-///   2. `--output-format streaming-json`
-///   3. `--always-approve`
-///   4. `--no-alt-screen`
-///   5. (resume) `--resume <sid>`
-///   6. (model)  `-m <model>`
+/// Build the grok `Command`.
 ///
-/// `current_dir` is set for cwd (no `--cwd` flag). Child env is set from
-/// `env_vars` so Inherit propagation can thread `XAI_API_KEY` etc.
+/// Passes `--cwd <working_dir>`, `--permission-mode <mode>` (or `--always-approve`
+/// for explicit bypass), and `--rules <system_prompt>` without writing any files
+/// into `working_dir`.
 pub fn spawn_grok(ctx: &SpawnContext, env_vars: &[(String, String)]) -> std::io::Result<Child> {
     let mut cmd = Command::new(ctx.grok_binary);
     cmd.current_dir(ctx.working_dir);
-    cmd.args(grok_args(ctx));
+    cmd.args(build_spawn_args(ctx));
     cmd.envs(env_vars.iter().cloned());
     cmd.stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -53,8 +49,8 @@ pub fn spawn_grok(ctx: &SpawnContext, env_vars: &[(String, String)]) -> std::io:
 }
 
 /// Build the grok argument vector (pure, no spawn) so the flag set is
-/// unit-testable. See `spawn_grok` for the canonical order + rationale.
-fn grok_args(ctx: &SpawnContext) -> Vec<String> {
+/// unit-testable and inspectable by `cocli doctor`.
+pub fn build_spawn_args(ctx: &SpawnContext) -> Vec<String> {
     let mut args: Vec<String> = vec![];
     if let Some(prompt) = prompt_arg(ctx.initial_prompt, ctx.system_prompt) {
         args.push("-p".to_string());
@@ -62,8 +58,26 @@ fn grok_args(ctx: &SpawnContext) -> Vec<String> {
     }
     args.push("--output-format".to_string());
     args.push("streaming-json".to_string());
-    args.push("--always-approve".to_string());
+    args.push("--cwd".to_string());
+    args.push(ctx.working_dir.to_string_lossy().to_string());
+    match ctx.permission_mode {
+        PermissionMode::AcceptEdits => {
+            args.push("--permission-mode".to_string());
+            args.push("acceptEdits".to_string());
+        }
+        PermissionMode::ReadOnly => {
+            args.push("--permission-mode".to_string());
+            args.push("plan".to_string());
+        }
+        PermissionMode::Bypass => {
+            args.push("--always-approve".to_string());
+        }
+    }
     args.push("--no-alt-screen".to_string());
+    if !ctx.initial_prompt.is_empty() && !ctx.system_prompt.is_empty() {
+        args.push("--rules".to_string());
+        args.push(ctx.system_prompt.to_string());
+    }
     if let Some(sid) = ctx.resume_session {
         args.push("--resume".to_string());
         args.push(sid.to_string());
@@ -74,6 +88,11 @@ fn grok_args(ctx: &SpawnContext) -> Vec<String> {
         args.push(ctx.model.to_string());
     }
     args
+}
+
+#[cfg(test)]
+fn grok_args(ctx: &SpawnContext) -> Vec<String> {
+    build_spawn_args(ctx)
 }
 
 /// Write `<work_dir>/AGENTS.md` from `system_prompt`. No-op when
@@ -113,6 +132,7 @@ mod tests {
             resume_session,
             system_prompt,
             initial_prompt,
+            permission_mode: PermissionMode::AcceptEdits,
         }
     }
 
@@ -209,7 +229,7 @@ mod tests {
     }
 
     #[test]
-    fn grok_args_canonical_order_matches_design_spike() {
+    fn grok_args_canonical_order_for_accept_edits_and_rules() {
         let c = ctx("SYS", "INIT PROMPT", None, "grok-1");
         let args = grok_args(&c);
         let expected: Vec<String> = vec![
@@ -217,11 +237,31 @@ mod tests {
             "INIT PROMPT".to_string(),
             "--output-format".to_string(),
             "streaming-json".to_string(),
-            "--always-approve".to_string(),
+            "--cwd".to_string(),
+            "/tmp/grok-ws".to_string(),
+            "--permission-mode".to_string(),
+            "acceptEdits".to_string(),
             "--no-alt-screen".to_string(),
+            "--rules".to_string(),
+            "SYS".to_string(),
             "-m".to_string(),
             "grok-1".to_string(),
         ];
         assert_eq!(args, expected);
+        assert!(!args.contains(&"--always-approve".to_string()));
+    }
+
+    #[test]
+    fn grok_args_read_only_and_bypass_modes() {
+        let mut ro = ctx("SYS", "INIT", None, "");
+        ro.permission_mode = PermissionMode::ReadOnly;
+        let ro_args = grok_args(&ro);
+        assert!(ro_args.windows(2).any(|w| w == ["--permission-mode", "plan"]));
+        assert!(!ro_args.contains(&"--always-approve".to_string()));
+
+        let mut bypass = ctx("SYS", "INIT", None, "");
+        bypass.permission_mode = PermissionMode::Bypass;
+        let bypass_args = grok_args(&bypass);
+        assert!(bypass_args.contains(&"--always-approve".to_string()));
     }
 }

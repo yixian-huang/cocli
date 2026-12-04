@@ -1,5 +1,6 @@
 //! Local server assembly for cocli.
 
+pub mod cli_check;
 mod mcp;
 mod runtime;
 mod skills;
@@ -22,6 +23,7 @@ use cocli_store::{Store, StoreError};
 use cocli_ws::EventHub;
 use tokio::net::TcpListener;
 
+pub use cli_check::{run_cli_checks, CliCheckOptions, CLI_CHECK_RUNTIMES};
 pub use runtime::{
     LocalRuntimeConfig, LocalRuntimeService, RuntimeSetupError, DEFAULT_TURN_IDLE_TIMEOUT,
     DEFAULT_TURN_MAX_DURATION,

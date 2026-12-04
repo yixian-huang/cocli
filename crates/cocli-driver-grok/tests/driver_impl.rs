@@ -185,9 +185,10 @@ fn grok_prepare_workspace_creates_grok_dir_and_no_agents_for_empty_prompt() {
 }
 
 #[test]
-fn grok_prepare_workspace_writes_agents_md_at_root_when_system_prompt_present() {
+fn grok_prepare_workspace_does_not_write_agents_md() {
     let tmp = tempfile::tempdir().unwrap();
     let drv = driver_for_test();
+    assert!(drv.supports_work_dir());
     let cfg = DriverAgentConfig {
         runtime: "grok",
         model: "grok-composer-2.5-fast",
@@ -199,9 +200,11 @@ fn grok_prepare_workspace_writes_agents_md_at_root_when_system_prompt_present() 
     drv.prepare_workspace(tmp.path(), &cfg, "agent-g", prompt)
         .unwrap();
     let md = tmp.path().join("AGENTS.md");
-    assert!(md.exists(), "AGENTS.md at workspace root");
-    assert_eq!(std::fs::read_to_string(&md).unwrap(), prompt);
-    // .grok dir also ensured
+    assert!(
+        !md.exists(),
+        "prepare_workspace must not write AGENTS.md (system prompt goes via --rules)"
+    );
+    // .grok dir still ensured in private dir
     assert!(tmp.path().join(".grok").is_dir());
 }
 
@@ -257,6 +260,7 @@ async fn grok_spawn_skips_config_toml_when_cli_transport_is_default() {
 
     let spawn_cfg = SpawnConfig {
         working_dir: work_dir,
+        private_dir: work_dir,
         model: "grok-beta",
         mcp_config: None,
         resume_session: Some("019e89ac-d61e-70f2-be42-30dba3d2ff43"),
@@ -266,6 +270,7 @@ async fn grok_spawn_skips_config_toml_when_cli_transport_is_default() {
         system_prompt: "PLATFORM",
         initial_prompt: "Do the thing",
         env_vars: &env,
+        permission_mode: cocli_driver_core::PermissionMode::AcceptEdits,
     };
 
     // Write happens inside driver::spawn *before* the actual Command::spawn.
@@ -441,6 +446,7 @@ fn grok_process_driver_resolves_turn_usage_from_signals_and_unified() {
     let factory = driver_for_test();
     let spawn_cfg = SpawnConfig {
         working_dir: &work_dir,
+        private_dir: &work_dir,
         model: "grok-composer-2.5-fast",
         mcp_config: None,
         resume_session: None,
@@ -450,6 +456,7 @@ fn grok_process_driver_resolves_turn_usage_from_signals_and_unified() {
         system_prompt: "",
         initial_prompt: "hello",
         env_vars: &[],
+        permission_mode: cocli_driver_core::PermissionMode::AcceptEdits,
     };
     let process = factory
         .as_process_factory()

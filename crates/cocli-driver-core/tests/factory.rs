@@ -211,6 +211,7 @@ fn process_factory_returns_fresh_driver_instances() {
         .expect("stateful driver exposes a process factory");
     let config = SpawnConfig {
         working_dir: Path::new("/tmp"),
+        private_dir: Path::new("/tmp"),
         model: "model",
         mcp_config: None,
         resume_session: None,
@@ -220,6 +221,7 @@ fn process_factory_returns_fresh_driver_instances() {
         system_prompt: "",
         initial_prompt: "",
         env_vars: &[],
+        permission_mode: cocli_driver_core::PermissionMode::AcceptEdits,
     };
 
     let first = factory.new_process(&config);

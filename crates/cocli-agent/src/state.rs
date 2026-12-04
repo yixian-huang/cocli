@@ -14,6 +14,7 @@ use tokio::process::{Child, ChildStdin};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
+use cocli_driver_core::types::PermissionMode;
 use cocli_driver_core::{Driver, DriverEvent};
 
 /// Stored in `Running` for turn-exit drivers.
@@ -21,11 +22,13 @@ use cocli_driver_core::{Driver, DriverEvent};
 pub struct RespawnCtx {
     pub driver: Arc<dyn Driver>,
     pub work_dir: PathBuf,
+    pub private_dir: PathBuf,
     pub model: String,
     pub server_url: String,
     pub auth_token: String,
     pub system_prompt: String,
     pub env_vars: Vec<(String, String)>,
+    pub permission_mode: PermissionMode,
 }
 
 /// Where the actor stores the subprocess stdin handle.

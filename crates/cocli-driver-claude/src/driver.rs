@@ -93,13 +93,11 @@ impl Driver for ClaudeDriver {
     }
 
     fn spawn(&self, cfg: &SpawnConfig) -> Result<tokio::process::Child, DriverError> {
-        // Phase 2a-prime: write .mcp-config.json here (was in actor::start).
-        // Bytes are guaranteed identical to Phase 2a's
-        // cocli_bridge_config::write_mcp_config — see fixture-compare test
-        // in tests/driver_impl.rs. The deprecated writer still runs in
-        // actor::start during PR2; Task 8 removes the duplicate.
+        // Write bridge config and per-mode settings into `cfg.private_dir`,
+        // never into an external `cfg.working_dir` repository.
+        std::fs::create_dir_all(cfg.private_dir).map_err(DriverError::Io)?;
         let mcp_config_path = crate::spawn::write_claude_mcp_config(
-            cfg.working_dir,
+            cfg.private_dir,
             &self.bridge_binary,
             cfg.agent_id,
             cfg.server_url,
@@ -107,15 +105,34 @@ impl Driver for ClaudeDriver {
         )
         .map_err(DriverError::Io)?;
 
+        let claude_private_dir = cfg.private_dir.join(".claude");
+        std::fs::create_dir_all(&claude_private_dir).map_err(DriverError::Io)?;
+        let settings_path = match cfg.permission_mode {
+            cocli_driver_core::types::PermissionMode::Bypass => {
+                claude_private_dir.join("settings.local.json")
+            }
+            cocli_driver_core::types::PermissionMode::AcceptEdits
+            | cocli_driver_core::types::PermissionMode::ReadOnly => {
+                let path = claude_private_dir.join("settings.dispatch.json");
+                let body = r#"{"permissions":{"allow":["mcp__chat__*"]}}"#;
+                std::fs::write(&path, body).map_err(DriverError::Io)?;
+                path
+            }
+        };
+        let settings_file = settings_path.is_file().then_some(settings_path.as_path());
+
         spawn_claude(&SpawnContext {
             claude_binary: &self.claude_binary,
             working_dir: cfg.working_dir,
+            private_dir: cfg.private_dir,
+            settings_file,
             model: cfg.model,
             mcp_config: Some(&mcp_config_path),
             resume_session: cfg.resume_session,
             system_prompt: cfg.system_prompt,
             initial_prompt: cfg.initial_prompt,
             env_vars: cfg.env_vars,
+            permission_mode: cfg.permission_mode,
         })
         .map_err(DriverError::Io)
     }
@@ -142,6 +159,10 @@ impl Driver for ClaudeDriver {
             root["session_id"] = serde_json::Value::String(session_id.to_string());
         }
         Some(root.to_string())
+    }
+
+    fn supports_work_dir(&self) -> bool {
+        true
     }
 
     fn supports_turn_cancel(&self) -> bool {

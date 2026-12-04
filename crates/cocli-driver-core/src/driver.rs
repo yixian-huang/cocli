@@ -84,6 +84,12 @@ pub trait Driver: Send + Sync {
         mode: MessageMode,
     ) -> Option<String>;
 
+    /// Whether the runtime supports running in an external `work_dir` separated
+    /// from the agent's private directory without writing cocli files into `work_dir`.
+    fn supports_work_dir(&self) -> bool {
+        false
+    }
+
     /// Whether the runtime supports turn cancellation.
     fn supports_turn_cancel(&self) -> bool;
 

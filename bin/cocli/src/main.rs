@@ -9,8 +9,8 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use cocli_api::{EchoRuntimeService, RuntimeService};
 use cocli_server::{
-    LocalRuntimeConfig, LocalRuntimeService, Server, ServerConfig, DEFAULT_TURN_IDLE_TIMEOUT,
-    DEFAULT_TURN_MAX_DURATION,
+    run_cli_checks, CliCheckOptions, LocalRuntimeConfig, LocalRuntimeService, Server, ServerConfig,
+    CLI_CHECK_RUNTIMES, DEFAULT_TURN_IDLE_TIMEOUT, DEFAULT_TURN_MAX_DURATION,
 };
 use uuid::Uuid;
 
@@ -91,6 +91,21 @@ enum Command {
         /// Absolute local locator for the resource handle.
         #[arg(long)]
         local_locator: PathBuf,
+    },
+    /// Run two-layer CLI compatibility checks (static --help flags + cached smoke turn).
+    Doctor {
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+        /// Re-run real smoke checks even when the cached CLI version matches.
+        #[arg(long)]
+        force: bool,
+        /// Only run Layer-1 static --help flag checks (skip live smoke turns).
+        #[arg(long)]
+        no_smoke: bool,
+        /// Limit checks to one or more runtimes (claude, codex, grok).
+        #[arg(long)]
+        runtime: Vec<String>,
     },
 }
 
@@ -219,7 +234,86 @@ async fn run_state_command(command: Command, data_dir: &std::path::Path) -> Resu
             );
             Ok(())
         }
+        Command::Doctor {
+            json,
+            force,
+            no_smoke,
+            runtime,
+        } => run_doctor_command(data_dir, json, force, no_smoke, runtime).await,
     }
+}
+
+async fn run_doctor_command(
+    data_dir: &std::path::Path,
+    json_output: bool,
+    force: bool,
+    no_smoke: bool,
+    runtimes: Vec<String>,
+) -> Result<()> {
+    let mut opts = CliCheckOptions::new(data_dir.join("cli-check.json"));
+    opts.force = force;
+    opts.run_smoke = !no_smoke;
+    if !runtimes.is_empty() {
+        for name in &runtimes {
+            if !CLI_CHECK_RUNTIMES.contains(&name.as_str()) {
+                anyhow::bail!(
+                    "unsupported runtime `{name}` for cocli doctor; expected one of: {}",
+                    CLI_CHECK_RUNTIMES.join(", ")
+                );
+            }
+        }
+        opts.runtimes = runtimes;
+    }
+
+    let checks = run_cli_checks(opts).await;
+    let blocking_count = checks
+        .iter()
+        .filter(|entry| entry.installed && entry.blocking_reason.is_some())
+        .count();
+
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "status": if blocking_count == 0 { "ok" } else { "error" },
+                "checks": checks,
+            }))
+            .context("failed to serialize doctor output")?
+        );
+    } else {
+        for entry in &checks {
+            let status = if !entry.installed {
+                "missing"
+            } else if entry.blocking_reason.is_some() {
+                "BLOCKED"
+            } else {
+                "OK"
+            };
+            let version = if entry.version.is_empty() {
+                "-"
+            } else {
+                entry.version.as_str()
+            };
+            let static_label = if entry.static_ok { "ok" } else { "failed" };
+            let smoke_label = if entry.smoke.status.is_empty() {
+                "not_run"
+            } else {
+                entry.smoke.status.as_str()
+            };
+            println!(
+                "{:<8} {:<8} static={:<6} smoke={:<8} version={}",
+                entry.runtime, status, static_label, smoke_label, version
+            );
+            if let Some(reason) = &entry.blocking_reason {
+                println!("         reason: {reason}");
+            }
+        }
+    }
+
+    if blocking_count > 0 {
+        anyhow::bail!("{blocking_count} runtime CLI check(s) failed");
+    }
+    Ok(())
 }
 
 async fn restore_snapshot(data_dir: &std::path::Path, input: &std::path::Path) -> Result<()> {
@@ -541,6 +635,38 @@ mod tests {
                 assert_eq!(local_locator, PathBuf::from("/tmp/moved-checkout"));
             }
             other => panic!("expected rebind command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn doctor_parses_flags_and_runtime_filters() {
+        let args = Args::try_parse_from([
+            "cocli",
+            "--data-dir",
+            "/tmp/cocli-data",
+            "doctor",
+            "--json",
+            "--force",
+            "--no-smoke",
+            "--runtime",
+            "claude",
+            "--runtime",
+            "grok",
+        ])
+        .expect("doctor should parse");
+        match args.command {
+            Some(Command::Doctor {
+                json,
+                force,
+                no_smoke,
+                runtime,
+            }) => {
+                assert!(json);
+                assert!(force);
+                assert!(no_smoke);
+                assert_eq!(runtime, vec!["claude", "grok"]);
+            }
+            other => panic!("expected doctor command, got {other:?}"),
         }
     }
 }

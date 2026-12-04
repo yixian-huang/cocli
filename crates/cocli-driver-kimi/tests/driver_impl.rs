@@ -114,6 +114,7 @@ fn kimi_process_encodes_prompt_and_steer_jsonrpc() {
     let factory = driver_for_test();
     let cfg = cocli_driver_core::types::SpawnConfig {
         working_dir: std::path::Path::new("/tmp/ws"),
+        private_dir: std::path::Path::new("/tmp/ws"),
         model: "kimi-k2",
         mcp_config: None,
         resume_session: Some("sess-1"),
@@ -123,6 +124,7 @@ fn kimi_process_encodes_prompt_and_steer_jsonrpc() {
         system_prompt: "SYS",
         initial_prompt: "BOOT",
         env_vars: &[],
+        permission_mode: cocli_driver_core::PermissionMode::AcceptEdits,
     };
     let process = factory.as_process_factory().unwrap().new_process(&cfg);
 
@@ -147,6 +149,7 @@ fn kimi_initializer_keeps_slock_protocol_1_3() {
     let factory = driver_for_test();
     let cfg = cocli_driver_core::types::SpawnConfig {
         working_dir: std::path::Path::new("/tmp/ws"),
+        private_dir: std::path::Path::new("/tmp/ws"),
         model: "kimi-k2",
         mcp_config: None,
         resume_session: Some("sess-1"),
@@ -156,6 +159,7 @@ fn kimi_initializer_keeps_slock_protocol_1_3() {
         system_prompt: "SYS",
         initial_prompt: "BOOT",
         env_vars: &[],
+        permission_mode: cocli_driver_core::PermissionMode::AcceptEdits,
     };
     let process = factory.as_process_factory().unwrap().new_process(&cfg);
     let mut bytes = Vec::new();
@@ -176,6 +180,7 @@ fn kimi_process_accepts_wire_1_9_initialize_result() {
     let factory = driver_for_test();
     let cfg = cocli_driver_core::types::SpawnConfig {
         working_dir: std::path::Path::new("/tmp/ws"),
+        private_dir: std::path::Path::new("/tmp/ws"),
         model: "kimi-k2",
         mcp_config: None,
         resume_session: Some("sess-1"),
@@ -185,6 +190,7 @@ fn kimi_process_accepts_wire_1_9_initialize_result() {
         system_prompt: "SYS",
         initial_prompt: "BOOT",
         env_vars: &[],
+        permission_mode: cocli_driver_core::PermissionMode::AcceptEdits,
     };
     let process = factory.as_process_factory().unwrap().new_process(&cfg);
     let evs = process.parse_event(

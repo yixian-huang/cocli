@@ -32,8 +32,8 @@ use cocli_driver_core::subtraits::{
     ProcessFactory, ProcessInitializer, StdinBinder, TurnInterruptor,
 };
 use cocli_driver_core::types::{
-    BusyDeliveryMode, DriverAgentConfig, EnvPropagation, MessageMode, SkillCompatibility,
-    SpawnConfig,
+    BusyDeliveryMode, DriverAgentConfig, EnvPropagation, MessageMode, PermissionMode,
+    SkillCompatibility, SpawnConfig,
 };
 use cocli_driver_core::{Driver, DriverError, DriverEvent};
 use tokio::io::AsyncWriteExt;
@@ -42,8 +42,9 @@ use crate::events::parse_line;
 use crate::skill_probe;
 use crate::spawn::{spawn_codex, SpawnContext};
 use crate::stdin::{
-    encode_initialize, encode_thread_fork, encode_thread_resume, encode_thread_start,
-    encode_turn_interrupt, encode_turn_start, encode_turn_steer, encode_user_message,
+    encode_initialize, encode_thread_fork, encode_thread_resume_with_permission,
+    encode_thread_start, encode_thread_start_with_permission, encode_turn_interrupt,
+    encode_turn_start, encode_turn_steer, encode_user_message,
 };
 use crate::types::RateLimitSnapshot;
 
@@ -159,6 +160,10 @@ impl Driver for CodexDriver {
         // Router builds the check_messages bootstrap; the actor writes it
         // after the JSON-RPC handshake completes (thread id is required
         // before encode_stdin_message can emit turn/start).
+        true
+    }
+
+    fn supports_work_dir(&self) -> bool {
         true
     }
 
@@ -289,6 +294,7 @@ struct SpawnParams {
     /// Router-built bootstrap user turn (check_messages callout).
     initial_prompt: String,
     resume_session: Option<String>,
+    permission_mode: PermissionMode,
 }
 
 impl CodexState {
@@ -457,6 +463,7 @@ impl CodexProcessDriver {
                 .unwrap_or(DEFAULT_BOOTSTRAP_PROMPT)
                 .to_string(),
             resume_session: resume_session.map(|s| s.to_string()),
+            permission_mode: PermissionMode::AcceptEdits,
         });
     }
 
@@ -622,10 +629,16 @@ impl CodexProcessDriver {
             return encode_thread_start("", "", "", 2);
         };
         if let Some(resume) = &p.resume_session {
-            encode_thread_resume(resume, 2)
+            encode_thread_resume_with_permission(resume, p.permission_mode, 2)
         } else {
             let work_dir_s = p.work_dir.to_string_lossy();
-            encode_thread_start(&work_dir_s, &p.system_prompt, &p.model, 2)
+            encode_thread_start_with_permission(
+                &work_dir_s,
+                &p.system_prompt,
+                &p.model,
+                p.permission_mode,
+                2,
+            )
         }
     }
 
@@ -854,6 +867,7 @@ impl Driver for CodexProcessDriver {
                 system_prompt: cfg.system_prompt.to_string(),
                 initial_prompt: cfg.initial_prompt.to_string(),
                 resume_session: cfg.resume_session.map(|s| s.to_string()),
+                permission_mode: cfg.permission_mode,
             });
         }
         spawn_codex(&SpawnContext {
@@ -1092,6 +1106,10 @@ impl Driver for CodexProcessDriver {
             );
         }
         Some(encoded)
+    }
+
+    fn supports_work_dir(&self) -> bool {
+        true
     }
 
     fn supports_turn_cancel(&self) -> bool {

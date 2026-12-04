@@ -6153,3 +6153,134 @@ async fn startup_exhausts_delivery_the_runtime_had_accepted_before_restart() {
     let messages = wait_for_channel_messages(app, &channel.id.to_string(), 1).await;
     assert_eq!(messages.as_array().map(Vec::len), Some(1));
 }
+
+struct WorkDirAndDoctorRuntime;
+
+#[async_trait]
+impl RuntimeService for WorkDirAndDoctorRuntime {
+    async fn list(&self) -> Vec<RuntimeInfo> {
+        vec![
+            RuntimeInfo {
+                name: "claude".to_owned(),
+                installed: true,
+                binary: Some("/usr/local/bin/claude".to_owned()),
+                version: Some("2.1.336".to_owned()),
+                models: vec!["sonnet".to_owned()],
+                capabilities: vec!["work_dir".to_owned(), "turn_cancel".to_owned()],
+                unavailable_reason: None,
+            },
+            RuntimeInfo {
+                name: "gemini".to_owned(),
+                installed: true,
+                binary: Some("/usr/local/bin/gemini".to_owned()),
+                version: Some("0.1.0".to_owned()),
+                models: vec!["gemini-2.5-pro".to_owned()],
+                capabilities: vec!["turn_cancel".to_owned()],
+                unavailable_reason: None,
+            },
+        ]
+    }
+
+    async fn reply(&self, _agent: &Agent, message: &Message) -> Result<String, RuntimeError> {
+        Ok(format!("ok: {}", message.content))
+    }
+
+    async fn check_clis(&self, _force: bool) -> Result<Vec<cocli_api::CliCheckEntry>, RuntimeError> {
+        Ok(vec![cocli_api::CliCheckEntry {
+            runtime: "claude".to_owned(),
+            installed: true,
+            binary: Some("/usr/local/bin/claude".to_owned()),
+            version: "2.1.336".to_owned(),
+            static_ok: true,
+            missing_flags: Vec::new(),
+            static_problem: None,
+            smoke: cocli_api::CliSmokeRecord {
+                status: "failed".to_owned(),
+                version: "2.1.336".to_owned(),
+                checked_at: "2026-12-04T00:00:00Z".to_owned(),
+                detail: "OAuth expired".to_owned(),
+            },
+            blocking_reason: Some("claude CLI smoke check failed: OAuth expired".to_owned()),
+        }])
+    }
+}
+
+#[tokio::test]
+async fn create_agent_validates_work_dir_and_permission_ceiling_and_doctor_surfaces_cli_checks() {
+    let store = Store::in_memory().await.expect("store");
+    let app = router(store, Arc::new(WorkDirAndDoctorRuntime));
+    let external = tempfile::tempdir().expect("temp work_dir");
+
+    // 1. Unadapted runtime (gemini, no work_dir capability) must reject work_dir.
+    let (status, body) = json_request(
+        app.clone(),
+        "POST",
+        "/api/agents",
+        json!({
+            "name": "bad-workdir",
+            "runtime": "gemini",
+            "work_dir": external.path().to_string_lossy(),
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body["error"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("does not support external work_dir"));
+
+    // 2. Adapted runtime (claude) must reject bypass when work_dir is set.
+    let (status, body) = json_request(
+        app.clone(),
+        "POST",
+        "/api/agents",
+        json!({
+            "name": "bad-bypass",
+            "runtime": "claude",
+            "work_dir": external.path().to_string_lossy(),
+            "permission_mode": "bypass",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body["error"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("bypass"));
+
+    // 3. Adapted runtime (claude) accepts work_dir with default accept_edits.
+    let (status, created) = json_request(
+        app.clone(),
+        "POST",
+        "/api/agents",
+        json!({
+            "name": "repo-worker",
+            "runtime": "claude",
+            "work_dir": external.path().to_string_lossy(),
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(
+        created["work_dir"].as_str(),
+        Some(external.path().to_string_lossy().as_ref())
+    );
+    assert_eq!(created["permission_mode"], "accept_edits");
+
+    // 4. Unified /api/doctor exposes cliCheck and cli_smoke_failed finding.
+    let (status, doctor) = json_request(app, "GET", "/api/doctor", json!(null)).await;
+    assert_eq!(status, StatusCode::OK);
+    let claude = doctor["runtimes"]
+        .as_array()
+        .expect("runtimes")
+        .iter()
+        .find(|r| r["name"] == "claude")
+        .expect("claude runtime");
+    assert_eq!(claude["status"], "error");
+    assert_eq!(claude["cliCheck"]["smoke"]["status"], "failed");
+    assert!(doctor["findings"]
+        .as_array()
+        .expect("findings")
+        .iter()
+        .any(|f| f["code"] == "cli_smoke_failed" && f["runtime"] == "claude"));
+}

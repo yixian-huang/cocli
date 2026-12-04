@@ -229,6 +229,8 @@ impl AgentRouter {
                 config.runtime.clone()
             },
             workspace_root: self.cfg.agent_workspace_root.clone(),
+            work_dir: None,
+            permission_mode: cocli_driver_core::PermissionMode::AcceptEdits,
             server_url: self.cfg.server_url.clone(),
             // Phase 0a: reuse the machine API key as the per-agent bearer.
             auth_token: self.cfg.api_key.clone(),

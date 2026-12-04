@@ -18,6 +18,7 @@ fn factory() -> CodexDriver {
 fn cfg(work: &std::path::Path) -> SpawnConfig<'_> {
     SpawnConfig {
         working_dir: work,
+        private_dir: work,
         model: "gpt-5",
         mcp_config: None,
         resume_session: None,
@@ -27,6 +28,7 @@ fn cfg(work: &std::path::Path) -> SpawnConfig<'_> {
         system_prompt: "",
         initial_prompt: "",
         env_vars: &[],
+        permission_mode: cocli_driver_core::PermissionMode::AcceptEdits,
     }
 }
 

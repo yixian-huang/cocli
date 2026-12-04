@@ -99,11 +99,9 @@ fn spawn_args_omit_mcp_flags_when_no_bridge() {
 }
 
 #[test]
-fn spawn_writes_agents_md_when_system_prompt_set() {
+fn spawn_never_writes_agents_md_into_working_dir() {
     use cocli_driver_codex::spawn_codex;
     let tmp = tempfile::tempdir().unwrap();
-    // Use /usr/bin/false so spawn returns Err quickly without
-    // leaving a zombie process.
     let c = SpawnContext {
         codex_binary: Path::new("/usr/bin/false"),
         bridge_binary: Path::new("/opt/cocli/bin/cocli-bridge"),
@@ -116,17 +114,15 @@ fn spawn_writes_agents_md_when_system_prompt_set() {
         system_prompt: "You are codex.",
         env_vars: &[],
     };
-    // spawn may error (false exits immediately); AGENTS.md must be
-    // written BEFORE the spawn attempt.
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
     let _ = runtime.block_on(async { spawn_codex(&c) });
-    let agents_md = tmp.path().join("AGENTS.md");
-    assert!(agents_md.exists(), "AGENTS.md should be written");
-    let body = std::fs::read_to_string(&agents_md).unwrap();
-    assert_eq!(body, "You are codex.");
+    assert!(
+        !tmp.path().join("AGENTS.md").exists(),
+        "spawn_codex must never write AGENTS.md into working_dir (system prompt goes over developerInstructions)"
+    );
 }
 
 #[test]

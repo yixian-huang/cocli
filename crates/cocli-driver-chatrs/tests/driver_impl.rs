@@ -312,6 +312,7 @@ async fn chatrs_spawn_writes_agent_json_side_effect() {
 
     let cfg = SpawnConfig {
         working_dir: tmp.path(),
+        private_dir: tmp.path(),
         model: "claude-haiku-4-5",
         mcp_config: None,
         resume_session: None,
@@ -321,6 +322,7 @@ async fn chatrs_spawn_writes_agent_json_side_effect() {
         system_prompt: "",
         initial_prompt: "",
         env_vars: &[],
+        permission_mode: cocli_driver_core::PermissionMode::AcceptEdits,
     };
 
     // Spawn may or may not succeed (depends on /bin/false existing); we
@@ -399,6 +401,7 @@ async fn chatrs_spawn_writes_write_enabled_false_when_env_missing() {
 
     let cfg = SpawnConfig {
         working_dir: tmp.path(),
+        private_dir: tmp.path(),
         model: "claude-haiku-4-5",
         mcp_config: None,
         resume_session: None,
@@ -408,6 +411,7 @@ async fn chatrs_spawn_writes_write_enabled_false_when_env_missing() {
         system_prompt: "",
         initial_prompt: "",
         env_vars: &[],
+        permission_mode: cocli_driver_core::PermissionMode::AcceptEdits,
     };
     // Spawn may fail if chatrs is missing; agent.json must still be written first.
     let _ = drv.spawn(&cfg);
@@ -435,6 +439,7 @@ async fn chatrs_spawn_writes_write_enabled_true_when_env_says_true() {
 
     let cfg = SpawnConfig {
         working_dir: tmp.path(),
+        private_dir: tmp.path(),
         model: "claude-haiku-4-5",
         mcp_config: None,
         resume_session: None,
@@ -444,6 +449,7 @@ async fn chatrs_spawn_writes_write_enabled_true_when_env_says_true() {
         system_prompt: "",
         initial_prompt: "",
         env_vars: &env,
+        permission_mode: cocli_driver_core::PermissionMode::AcceptEdits,
     };
     let _ = drv.spawn(&cfg);
 

@@ -16,7 +16,7 @@ pub mod usage;
 
 pub use driver::GrokDriver;
 pub use events::{parse_line, GrokEvent};
-pub use spawn::{spawn_grok, write_grok_agents_md, SpawnContext};
+pub use spawn::{build_spawn_args, spawn_grok, write_grok_agents_md, SpawnContext};
 pub use stdin::encode_stdin_message;
 pub use usage::{
     context_window_for_model, grok_home_dir, list_models_from_cache, GrokCachedModel,

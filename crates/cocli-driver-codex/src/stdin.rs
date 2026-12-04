@@ -7,7 +7,16 @@
 //! `serde_json::to_string` — output is compact JSON (no trailing newline;
 //! the actor / caller adds `\n`).
 
+use cocli_driver_core::types::PermissionMode;
 use serde_json::{json, Value};
+
+fn sandbox_mode_for_permission(permission_mode: PermissionMode) -> &'static str {
+    match permission_mode {
+        PermissionMode::AcceptEdits => "workspace-write",
+        PermissionMode::ReadOnly => "read-only",
+        PermissionMode::Bypass => "danger-full-access",
+    }
+}
 
 /// Build a `turn/start` request (idle agent — no active turn).
 pub fn encode_turn_start(text: &str, thread_id: &str, request_id: u64) -> String {
@@ -84,12 +93,32 @@ pub fn encode_thread_start(
     model: &str,
     request_id: u64,
 ) -> String {
+    encode_thread_start_with_permission(
+        work_dir,
+        system_prompt,
+        model,
+        PermissionMode::AcceptEdits,
+        request_id,
+    )
+}
+
+/// Build the `thread/start` request with an explicit [`PermissionMode`].
+pub fn encode_thread_start_with_permission(
+    work_dir: &str,
+    system_prompt: &str,
+    model: &str,
+    permission_mode: PermissionMode,
+    request_id: u64,
+) -> String {
     let mut params = serde_json::Map::new();
-    params.insert("sandbox".into(), json!("danger-full-access"));
+    params.insert(
+        "sandbox".into(),
+        json!(sandbox_mode_for_permission(permission_mode)),
+    );
     params.insert("approvalPolicy".into(), json!("never"));
     params.insert("cwd".into(), json!(work_dir));
     if !system_prompt.is_empty() {
-        params.insert("baseInstructions".into(), json!(system_prompt));
+        params.insert("developerInstructions".into(), json!(system_prompt));
     }
     if !model.is_empty() {
         params.insert("model".into(), json!(model));
@@ -106,13 +135,22 @@ pub fn encode_thread_start(
 /// Build the `thread/resume` request used when the agent is resuming an
 /// existing codex thread.
 pub fn encode_thread_resume(thread_id: &str, request_id: u64) -> String {
+    encode_thread_resume_with_permission(thread_id, PermissionMode::AcceptEdits, request_id)
+}
+
+/// Build the `thread/resume` request with an explicit [`PermissionMode`].
+pub fn encode_thread_resume_with_permission(
+    thread_id: &str,
+    permission_mode: PermissionMode,
+    request_id: u64,
+) -> String {
     json!({
         "jsonrpc": "2.0",
         "id": request_id,
         "method": "thread/resume",
         "params": {
             "threadId": thread_id,
-            "sandbox": "danger-full-access",
+            "sandbox": sandbox_mode_for_permission(permission_mode),
             "approvalPolicy": "never",
         }
     })

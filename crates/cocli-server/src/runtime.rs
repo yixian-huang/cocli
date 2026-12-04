@@ -610,6 +610,30 @@ impl RuntimeService for LocalRuntimeService {
         }
     }
 
+    async fn check_clis(&self, force: bool) -> Result<Vec<cocli_api::CliCheckEntry>, RuntimeError> {
+        let data_root = self
+            .config
+            .workspace_root
+            .parent()
+            .unwrap_or(&self.config.workspace_root);
+        let mut opts = crate::cli_check::CliCheckOptions::new(data_root.join("cli-check.json"));
+        opts.force = force;
+        let mut runtimes = Vec::new();
+        for name in crate::cli_check::CLI_CHECK_RUNTIMES {
+            if let Some(info) = self.catalog.iter().find(|entry| entry.name == name) {
+                runtimes.push(name.to_owned());
+                if let Some(binary) = info.binary.as_deref() {
+                    opts.binaries.insert(name.to_owned(), PathBuf::from(binary));
+                }
+            }
+        }
+        if runtimes.is_empty() {
+            return Ok(Vec::new());
+        }
+        opts.runtimes = runtimes;
+        Ok(crate::cli_check::run_cli_checks(opts).await)
+    }
+
     async fn inspect_mcp(&self) -> Result<cocli_driver_core::McpInventory, RuntimeError> {
         Ok(crate::mcp::inspect(&self.catalog, &self.config).await)
     }
@@ -1024,10 +1048,14 @@ async fn start_running_actor(
         Some(provider) => provider.token(agent.id).await?,
         None => config.auth_token.clone(),
     };
+    let permission_mode =
+        cocli_driver_core::PermissionMode::parse(&agent.permission_mode).unwrap_or_default();
     let start = actor.start(StartCfg {
         registry: Arc::clone(registry),
         runtime_name: agent.runtime.clone(),
         workspace_root: config.workspace_root.clone(),
+        work_dir: agent.work_dir.as_deref().map(PathBuf::from),
+        permission_mode,
         server_url: config.server_url.clone(),
         auth_token,
         channel_id: Uuid::nil(),
@@ -2411,6 +2439,9 @@ fn capability_names(capabilities: &RuntimeCapabilities) -> Vec<String> {
         format!("env:{}", capabilities.env_propagation),
         format!("skills:{}", capabilities.skill_compatibility),
     ];
+    if capabilities.supports_work_dir {
+        names.push("work_dir".to_owned());
+    }
     if capabilities.supports_turn_cancel {
         names.push("turn_cancel".to_owned());
     }
@@ -3336,6 +3367,8 @@ done"#,
             instructions: None,
             runtime: runtime.to_owned(),
             model: Some("test-model".to_owned()),
+            work_dir: None,
+            permission_mode: "accept_edits".to_owned(),
             status: cocli_store::AgentStatus::Running,
             lifecycle_status: cocli_store::AgentLifecycleStatus::Active,
             created_by_agent_id: None,
@@ -3466,6 +3499,8 @@ done"#,
             instructions: None,
             runtime: "fake".to_owned(),
             model: Some("test-model".to_owned()),
+            work_dir: None,
+            permission_mode: "accept_edits".to_owned(),
             status: cocli_store::AgentStatus::Running,
             lifecycle_status: cocli_store::AgentLifecycleStatus::Active,
             created_by_agent_id: None,
@@ -4023,6 +4058,8 @@ done"#,
             instructions: None,
             runtime: "bootstrap-write".to_owned(),
             model: Some("test-model".to_owned()),
+            work_dir: None,
+            permission_mode: "accept_edits".to_owned(),
             status: cocli_store::AgentStatus::Running,
             lifecycle_status: cocli_store::AgentLifecycleStatus::Active,
             created_by_agent_id: None,

@@ -20,7 +20,9 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{broadcast, mpsc};
 use uuid::Uuid;
 
-use cocli_driver_core::types::{DriverAgentConfig, MessageMode, SpawnConfig, TurnStatus};
+use cocli_driver_core::types::{
+    DriverAgentConfig, MessageMode, PermissionMode, SpawnConfig, TurnStatus,
+};
 use cocli_driver_core::{Driver, DriverEvent};
 use cocli_pidfile::write_agent_pidfile;
 use cocli_protocol::{
@@ -52,6 +54,13 @@ pub struct StartCfg {
     pub registry: std::sync::Arc<cocli_runtime_pool::RuntimeRegistry>,
     pub runtime_name: String,
     pub workspace_root: PathBuf,
+    /// Optional external working directory (e.g. a target git repository).
+    /// When set, the runtime spawns with this directory as its `cwd`, while
+    /// cocli private state (memory mirror, bridge config, settings) stays in
+    /// `<workspace_root>/<agent_id>`. Unadapted drivers reject this explicitly.
+    pub work_dir: Option<PathBuf>,
+    /// Execution permission ceiling for this runtime session.
+    pub permission_mode: PermissionMode,
     pub server_url: String,
     pub auth_token: String,
     pub channel_id: Uuid,
@@ -90,8 +99,8 @@ impl AgentActor<Idle> {
     /// and MUST NOT emit `AgentSessionEndMsg` (no session was ever
     /// created — Go parity, codex review v2 fix #3).
     pub async fn start(self, cfg: StartCfg) -> Result<AgentActor<Running>, StartError> {
-        let work_dir = cfg.workspace_root.join(&self.id);
-        tokio::fs::create_dir_all(&work_dir)
+        let private_dir = cfg.workspace_root.join(&self.id);
+        tokio::fs::create_dir_all(&private_dir)
             .await
             .map_err(|e| StartError {
                 message: format!("mkdir workspace: {e}"),
@@ -101,6 +110,38 @@ impl AgentActor<Idle> {
         let registry_driver = cfg.registry.get(&cfg.runtime_name).ok_or(StartError {
             message: format!("runtime not available: {}", cfg.runtime_name),
         })?;
+        let work_dir = match cfg.work_dir {
+            Some(dir) => {
+                if !registry_driver.supports_work_dir() {
+                    return Err(StartError {
+                        message: format!(
+                            "runtime `{}` does not support external work_dir; refusing to fall back to private workspace",
+                            cfg.runtime_name
+                        ),
+                    });
+                }
+                if cfg.permission_mode == PermissionMode::Bypass {
+                    return Err(StartError {
+                        message: "permission_mode `bypass` is not allowed when external work_dir is set".to_owned(),
+                    });
+                }
+                if !dir.is_absolute() {
+                    return Err(StartError {
+                        message: format!("work_dir must be an absolute path: {}", dir.display()),
+                    });
+                }
+                if !dir.is_dir() {
+                    return Err(StartError {
+                        message: format!(
+                            "work_dir does not exist or is not a directory: {}",
+                            dir.display()
+                        ),
+                    });
+                }
+                dir
+            }
+            None => private_dir.clone(),
+        };
         let mut spawn_env: Vec<(String, String)> = cfg.env_vars.into_iter().collect();
         spawn_env.sort_by(|a, b| a.0.cmp(&b.0));
         if !cfg.model.is_empty() && !spawn_env.iter().any(|(key, _)| key == "CHATRS_MODEL") {
@@ -109,6 +150,7 @@ impl AgentActor<Idle> {
 
         let spawn_cfg = SpawnConfig {
             working_dir: &work_dir,
+            private_dir: &private_dir,
             model: &cfg.model,
             mcp_config: None,
             resume_session: cfg.resume_session.as_deref(),
@@ -118,6 +160,7 @@ impl AgentActor<Idle> {
             system_prompt: &cfg.system_prompt,
             initial_prompt: &cfg.initial_prompt,
             env_vars: &spawn_env,
+            permission_mode: cfg.permission_mode,
         };
 
         let driver: Arc<dyn Driver> = match registry_driver.as_process_factory() {
@@ -133,7 +176,7 @@ impl AgentActor<Idle> {
         };
         driver
             .prepare_workspace(
-                &work_dir,
+                &private_dir,
                 &driver_agent_config,
                 &self.id,
                 &cfg.system_prompt,
@@ -258,11 +301,13 @@ impl AgentActor<Idle> {
             Some(Arc::new(RespawnCtx {
                 driver: registry_driver,
                 work_dir: work_dir.clone(),
+                private_dir: private_dir.clone(),
                 model: cfg.model.clone(),
                 server_url: bridge_http_url,
                 auth_token: cfg.auth_token.clone(),
                 system_prompt: cfg.system_prompt.clone(),
                 env_vars: spawn_env,
+                permission_mode: cfg.permission_mode,
             }))
         } else {
             None
@@ -505,6 +550,7 @@ impl AgentActor<Running> {
         let initial_prompt = compose_session_bootstrap_prompt(&ctx.system_prompt, message);
         let spawn_cfg = SpawnConfig {
             working_dir: &ctx.work_dir,
+            private_dir: &ctx.private_dir,
             model: &ctx.model,
             mcp_config: None,
             resume_session: Some(self.state.session_id.as_str()).filter(|s| !s.is_empty()),
@@ -514,6 +560,7 @@ impl AgentActor<Running> {
             system_prompt: &ctx.system_prompt,
             initial_prompt: &initial_prompt,
             env_vars: &ctx.env_vars,
+            permission_mode: ctx.permission_mode,
         };
         let driver: Arc<dyn Driver> = match ctx.driver.as_process_factory() {
             Some(factory) => Arc::from(factory.new_process(&spawn_cfg)),
@@ -527,7 +574,12 @@ impl AgentActor<Running> {
             env_vars: &ctx.env_vars,
         };
         driver
-            .prepare_workspace(&ctx.work_dir, &driver_config, &self.id, &ctx.system_prompt)
+            .prepare_workspace(
+                &ctx.private_dir,
+                &driver_config,
+                &self.id,
+                &ctx.system_prompt,
+            )
             .map_err(|e| format!("prepare_workspace: {e}"))?;
         let mut new_child = driver
             .spawn(&spawn_cfg)
