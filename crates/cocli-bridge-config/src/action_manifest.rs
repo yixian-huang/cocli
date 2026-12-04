@@ -207,13 +207,17 @@ mod tests {
             "cocli message drill",
             "cocli message history",
             "cocli memory list",
-            "cocli reminder schedule",
+            "cocli self set-work",
         ] {
             assert!(
                 !prompt.contains(absent),
                 "extended leaked into core tier: {absent}"
             );
         }
+        assert!(
+            !format_platform_cli_prompt(None).contains("cocli reminder"),
+            "unimplemented reminder.* actions must not appear in the manifest"
+        );
         assert_eq!(
             core_cli_phrases().len(),
             10,

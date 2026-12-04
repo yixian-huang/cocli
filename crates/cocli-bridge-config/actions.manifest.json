@@ -261,52 +261,6 @@
       "example": "cocli self clear-work"
     },
     {
-      "action": "reminder.schedule",
-      "tool": "schedule_self",
-      "cli": [
-        "reminder",
-        "schedule"
-      ],
-      "tier": "extended",
-      "section": "Self / Reminders / Server",
-      "summary": "schedule a self reminder",
-      "example": "cocli reminder schedule --after-seconds 300 --payload \"follow up\"",
-      "flags": [
-        "--after-seconds",
-        "--payload",
-        "--channel",
-        "--target"
-      ]
-    },
-    {
-      "action": "reminder.cancel",
-      "tool": "cancel_self_reminder",
-      "cli": [
-        "reminder",
-        "cancel"
-      ],
-      "tier": "extended",
-      "section": "Self / Reminders / Server",
-      "summary": "cancel a scheduled reminder",
-      "example": "cocli reminder cancel --reminder-id \u003cid\u003e [--reason \"...\"]",
-      "flags": [
-        "--reminder-id",
-        "--reason"
-      ]
-    },
-    {
-      "action": "reminder.list",
-      "tool": "list_my_reminders",
-      "cli": [
-        "reminder",
-        "list"
-      ],
-      "tier": "extended",
-      "section": "Self / Reminders / Server",
-      "summary": "list scheduled reminders",
-      "example": "cocli reminder list"
-    },
-    {
       "action": "server.list",
       "tool": "list_server",
       "cli": [
