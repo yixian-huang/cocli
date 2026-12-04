@@ -289,3 +289,46 @@ async fn claude_spawn_with_separate_work_dir_never_writes_into_working_dir() {
         .join("settings.dispatch.json")
         .is_file());
 }
+
+#[test]
+fn claude_context_occupancy_tokens_includes_prompt_cache_tokens() {
+    let drv = driver_for_test();
+    assert_eq!(drv.context_occupancy_tokens(1_200, 3_400, 150_000), 154_600);
+    assert_eq!(drv.context_occupancy_tokens(u64::MAX, 10, 20), u64::MAX);
+}
+
+#[test]
+fn claude_classify_session_error_recognizes_claude_specific_and_common_errors() {
+    use cocli_driver_core::session::SessionErrorClass;
+
+    let drv = driver_for_test();
+    assert_eq!(
+        drv.classify_session_error("No conversation found with session ID: 9c1b2a"),
+        Some(SessionErrorClass::InvalidOrExpiredSession)
+    );
+    assert_eq!(
+        drv.classify_session_error("Failed to load session transcript: corrupted JSONL"),
+        Some(SessionErrorClass::InvalidOrExpiredSession)
+    );
+    assert_eq!(
+        drv.classify_session_error("Prompt is too long"),
+        Some(SessionErrorClass::ContextOverflow)
+    );
+    assert_eq!(
+        drv.classify_session_error("input length and max_tokens exceed context limit"),
+        Some(SessionErrorClass::ContextOverflow)
+    );
+    assert_eq!(
+        drv.classify_session_error("Model claude-unknown-99 is not available for this account"),
+        Some(SessionErrorClass::IncompatibleModelOrAgent)
+    );
+    assert_eq!(
+        drv.classify_session_error("API Error: rate_limit_error (429)"),
+        Some(SessionErrorClass::RateLimitOrQuota)
+    );
+    assert_eq!(
+        drv.classify_session_error("Claude usage limit reached. Your limit will reset at 4pm."),
+        Some(SessionErrorClass::RateLimitOrQuota)
+    );
+    assert_eq!(drv.classify_session_error("normal assistant output"), None);
+}

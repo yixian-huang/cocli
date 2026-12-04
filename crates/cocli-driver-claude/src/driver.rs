@@ -8,6 +8,7 @@
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
+use cocli_driver_core::session::{classify_common_session_error, SessionErrorClass};
 use cocli_driver_core::subtraits::ExitCodeClassifier;
 use cocli_driver_core::types::{
     BusyDeliveryMode, DriverAgentConfig, EnvPropagation, ExitCodeClass, MessageMode,
@@ -72,6 +73,61 @@ impl Driver for ClaudeDriver {
     fn context_window_tokens(&self) -> Option<u32> {
         // Sonnet/Opus advertise 200k tokens.
         Some(200_000)
+    }
+
+    fn context_occupancy_tokens(
+        &self,
+        input_tokens: u64,
+        cache_creation_tokens: u64,
+        cache_read_tokens: u64,
+    ) -> u64 {
+        input_tokens
+            .saturating_add(cache_creation_tokens)
+            .saturating_add(cache_read_tokens)
+    }
+
+    fn classify_session_error(&self, message: &str) -> Option<SessionErrorClass> {
+        let lower = message.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            return None;
+        }
+
+        if lower.contains("prompt is too long")
+            || lower.contains("input length and max_tokens exceed context limit")
+            || lower.contains("exceeded the context window")
+        {
+            return Some(SessionErrorClass::ContextOverflow);
+        }
+
+        if lower.contains("no conversation found with session id")
+            || lower.contains("could not find session")
+            || lower.contains("failed to load session")
+            || lower.contains("invalid session id")
+            || ((lower.contains("session") || lower.contains("transcript"))
+                && (lower.contains("corrupt") || lower.contains("malformed")))
+        {
+            return Some(SessionErrorClass::InvalidOrExpiredSession);
+        }
+
+        if lower.contains("model")
+            && (lower.contains("not available")
+                || lower.contains("does not exist")
+                || lower.contains("not supported")
+                || lower.contains("not found")
+                || lower.contains("invalid"))
+        {
+            return Some(SessionErrorClass::IncompatibleModelOrAgent);
+        }
+
+        if lower.contains("rate_limit_error")
+            || lower.contains("overloaded_error")
+            || lower.contains("usage limit reached")
+            || lower.contains("hit your limit")
+        {
+            return Some(SessionErrorClass::RateLimitOrQuota);
+        }
+
+        classify_common_session_error(message)
     }
 
     fn prepare_workspace(

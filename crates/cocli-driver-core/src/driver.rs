@@ -61,6 +61,32 @@ pub trait Driver: Send + Sync {
         None
     }
 
+    /// Effective context occupancy in tokens for a completed turn.
+    fn context_occupancy_tokens(
+        &self,
+        input_tokens: u64,
+        cache_creation_tokens: u64,
+        cache_read_tokens: u64,
+    ) -> u64 {
+        let _ = (cache_creation_tokens, cache_read_tokens);
+        input_tokens
+    }
+
+    /// Classify a runtime error message into a session lifecycle error class.
+    fn classify_session_error(&self, message: &str) -> Option<crate::session::SessionErrorClass> {
+        crate::session::classify_common_session_error(message)
+    }
+
+    /// Whether the runtime supports resetting the active thread/session in place.
+    fn supports_in_place_reset(&self) -> bool {
+        false
+    }
+
+    /// Whether the runtime supports resuming the same session across turns or respawns.
+    fn supports_cross_turn_resume(&self) -> bool {
+        true
+    }
+
     /// Materialize runtime-specific workspace state before spawn.
     fn prepare_workspace(
         &self,

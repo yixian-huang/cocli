@@ -14,6 +14,7 @@ pub mod mcp;
 pub mod mcp_adapter_sdk;
 pub mod mcp_bundle;
 pub mod mcp_governance;
+pub mod session;
 pub mod subtraits;
 pub mod types;
 
@@ -58,6 +59,13 @@ pub use mcp_governance::{
     McpProfileResolution, McpReloadResult, McpReloadStatus, McpReloadStrategy, McpRiskLevel,
     McpRollbackExecutionRequest, McpRollbackExecutionResult, McpRuntimeCapability,
     McpSessionEffectiveStatus, McpStateSummary, McpVerificationResult, McpVerificationStatus,
+};
+pub use session::{
+    classify_common_session_error, compute_runtime_config_digest, evaluate_session_lifecycle,
+    render_handoff_prompt, HandoffMode, HandoffTurn, RotationReason, RuntimeConfigDigest,
+    RuntimeConfigFingerprintInput, SessionEndKind, SessionErrorClass, SessionHandoff,
+    SessionHealthSnapshot, SessionLifecycleDecision, SessionLifecycleEvent, SessionPolicy,
+    SessionScopeKind,
 };
 pub use subtraits::{
     ExitCodeClassifier, ProcessFactory, ProcessInitializer, SessionFileGC, StdinBinder,
