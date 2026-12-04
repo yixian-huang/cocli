@@ -88,7 +88,8 @@ const POST_GOVERNANCE_COLUMNS: [(&str, &str); 7] = [
 
 const POST_GOVERNANCE_INDEXES: [&str; 1] = ["idx_agents_worker_lookup"];
 
-const GOVERNANCE_TABLES: [&str; 21] = [
+const GOVERNANCE_TABLES: [&str; 22] = [
+    "agent_session_bindings",
     "work_dispatches",
     "mcp_bundle_import_audits",
     "mcp_apply_runs",

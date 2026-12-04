@@ -327,6 +327,16 @@ impl ToolBackend for HttpToolBackend {
             "clear_working_state" => {
                 self.request_json("POST", &self.agent_path("/working/clear"), Some(&json!({})))
             }
+            "self_status" => self.request_json("GET", &self.agent_path("/self/status"), None),
+            "fork_thread" => {
+                let mut body = serde_json::Map::new();
+                copy_optional(&arguments, &mut body, "reason", &[]);
+                self.request_json(
+                    "POST",
+                    &self.agent_path("/self/fork"),
+                    Some(&Value::Object(body)),
+                )
+            }
             "doctor_machine" => self.request_json("GET", &self.agent_path("/doctor"), None),
             "work_dispatch" => {
                 let mut body = serde_json::Map::new();
@@ -344,6 +354,7 @@ impl ToolBackend for HttpToolBackend {
                 );
                 copy_optional(&arguments, &mut body, "source", &[]);
                 copy_optional(&arguments, &mut body, "model", &[]);
+                copy_optional(&arguments, &mut body, "session", &[]);
                 copy_optional(
                     &arguments,
                     &mut body,
@@ -970,6 +981,14 @@ fn parse_action(args: &[String]) -> Result<(String, &'static str, Value), Bridge
             "clear_working_state",
             json!({}),
         )),
+        ("self", "status") => Ok(("self.status".to_owned(), "self_status", json!({}))),
+        ("self", "fork") => Ok((
+            "self.fork".to_owned(),
+            "fork_thread",
+            json!({
+                "reason": flag_value(rest, "--reason").unwrap_or_default()
+            }),
+        )),
         ("doctor", "run") => Ok(("doctor.run".to_owned(), "doctor_machine", json!({}))),
         ("work", "dispatch") => Ok((
             "work.dispatch".to_owned(),
@@ -980,6 +999,7 @@ fn parse_action(args: &[String]) -> Result<(String, &'static str, Value), Bridge
                 "brief": required_flag(rest, "--brief")?,
                 "source": flag_value(rest, "--source"),
                 "model": flag_value(rest, "--model"),
+                "session": flag_value(rest, "--session"),
                 "permission_mode": flag_value(rest, "--permission-mode")
             }),
         )),
@@ -1291,6 +1311,21 @@ fn tool_definitions() -> Vec<Value> {
             json!({"type": "object", "properties": {}}),
         ),
         tool(
+            "self_status",
+            "Inspect this agent's current runtime session status, context pressure, and persisted session bindings.",
+            json!({"type": "object", "properties": {}}),
+        ),
+        tool(
+            "fork_thread",
+            "Fork or reset this agent's runtime session thread. Prefix reason with 'context_reset:' to rotate to a completely fresh session without cloned history.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "reason": {"type": "string", "description": "Optional reason for forking or resetting (prefix with 'context_reset:' for a clean context reset)."}
+                }
+            }),
+        ),
+        tool(
             "doctor_machine",
             "Run a read-only machine, user, Runtime, Skill, MCP, and instruction-context health check.",
             json!({"type": "object", "properties": {}}),
@@ -1306,6 +1341,7 @@ fn tool_definitions() -> Vec<Value> {
                     "brief": {"type": "string", "description": "Self-contained task instructions for the worker."},
                     "source": {"type": "string", "description": "Optional opaque source reference (title or URL) kept alongside the dispatch."},
                     "model": {"type": "string", "description": "Optional runtime model override."},
+                    "session": {"type": "string", "enum": ["auto", "fresh", "reuse"], "description": "Worker session lifecycle mode (default auto; fresh forces a clean session)."},
                     "permission_mode": {"type": "string", "enum": ["accept_edits", "read_only"], "description": "Permission ceiling for the worker (default accept_edits; bypass is rejected)."}
                 },
                 "required": ["runtime", "dir", "brief"]
@@ -2134,5 +2170,31 @@ mod tests {
         assert_eq!(resp["status"], "queued");
         let raw_req = server.join().expect("server thread");
         assert!(raw_req.starts_with("POST /api/bridge/agents/assistant-1/work/dispatch HTTP/1.1\r\n"));
+    }
+
+    #[test]
+    fn self_status_and_fork_actions_route_correctly() {
+        let backend = FakeBackend::default();
+        let status_out = run_action(&backend, &["self".to_owned(), "status".to_owned()]);
+        assert_eq!(status_out["ok"], true);
+        assert_eq!(status_out["action"], "self.status");
+
+        let fork_out = run_action(
+            &backend,
+            &[
+                "self".to_owned(),
+                "fork".to_owned(),
+                "--reason".to_owned(),
+                "context_reset: rotate".to_owned(),
+            ],
+        );
+        assert_eq!(fork_out["ok"], true);
+        assert_eq!(fork_out["action"], "self.fork");
+
+        let calls = backend.calls.lock().expect("calls");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, "self_status");
+        assert_eq!(calls[1].0, "fork_thread");
+        assert_eq!(calls[1].1["reason"], "context_reset: rotate");
     }
 }

@@ -6285,19 +6285,22 @@ async fn create_agent_validates_work_dir_and_permission_ceiling_and_doctor_surfa
         .any(|f| f["code"] == "cli_smoke_failed" && f["runtime"] == "claude"));
 }
 
+type WorkGate = (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+
 #[derive(Default)]
 struct WorkTestRuntime {
     fail_workers: AtomicBool,
     active_by_dir: Mutex<HashMap<String, usize>>,
     max_overlap_by_dir: Mutex<HashMap<String, usize>>,
     executed_briefs: Mutex<Vec<String>>,
+    executed_options: Mutex<Vec<cocli_api::ReplyOptions>>,
     cancelled_workers: Mutex<Vec<uuid::Uuid>>,
     /// Briefs matching keys in this map will signal `started` and wait on `release`.
-    gates: Mutex<HashMap<String, (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
+    gates: Mutex<HashMap<String, WorkGate>>,
 }
 
 impl WorkTestRuntime {
-    fn add_gate(&self, brief_key: &str) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+    fn add_gate(&self, brief_key: &str) -> WorkGate {
         let started = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
         self.gates.lock().expect("gates").insert(
@@ -6331,6 +6334,19 @@ impl RuntimeService for WorkTestRuntime {
                 unavailable_reason: None,
             },
         ]
+    }
+
+    async fn reply_with_options(
+        &self,
+        agent: &Agent,
+        message: &Message,
+        options: cocli_api::ReplyOptions,
+    ) -> Result<String, RuntimeError> {
+        self.executed_options
+            .lock()
+            .expect("executed_options")
+            .push(options);
+        self.reply(agent, message).await
     }
 
     async fn reply(&self, agent: &Agent, message: &Message) -> Result<String, RuntimeError> {
@@ -6840,6 +6856,7 @@ async fn work_dispatch_persists_across_restart_fails_stale_running_and_resumes_q
                 brief: "stale running before crash".to_owned(),
                 source: None,
                 permission_mode: "accept_edits".to_owned(),
+                session_mode: "auto".to_owned(),
             })
             .await
             .expect("create stale");
@@ -6859,6 +6876,7 @@ async fn work_dispatch_persists_across_restart_fails_stale_running_and_resumes_q
                 brief: "queued survives restart".to_owned(),
                 source: Some("restart-check".to_owned()),
                 permission_mode: "accept_edits".to_owned(),
+                session_mode: "auto".to_owned(),
             })
             .await
             .expect("create queued");
@@ -6916,4 +6934,166 @@ async fn work_dispatch_persists_across_restart_fails_stale_running_and_resumes_q
         |d| d["status"] == "done",
     )
     .await;
+}
+
+#[tokio::test]
+async fn work_dispatch_passes_session_mode_and_source_and_bridge_self_routes_work() {
+    let repo_dir = tempdir().expect("temp repo dir");
+    let store = Store::in_memory().await.expect("store should open");
+    let runtime = Arc::new(WorkTestRuntime::default());
+    let app = router_with_delivery_config(
+        store.clone(),
+        Arc::clone(&runtime) as Arc<dyn RuntimeService>,
+        DeliveryConfig {
+            poll_interval: Duration::from_millis(50),
+            ..DeliveryConfig::default()
+        },
+    );
+
+    let (status, assistant) = json_request(
+        app.clone(),
+        "POST",
+        "/api/agents",
+        json!({"name": "chief", "runtime": "claude"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let assistant_id: uuid::Uuid = assistant["id"].as_str().expect("id").parse().expect("uuid");
+    let assistant_token = store
+        .agent_bridge_token(assistant_id)
+        .await
+        .expect("token query")
+        .expect("token");
+
+    // 1. Invalid session mode is rejected with 400.
+    let (status, bad_err) = bridge_json_request(
+        app.clone(),
+        "POST",
+        &format!("/api/bridge/agents/{assistant_id}/work/dispatch"),
+        json!({
+            "runtime": "codex",
+            "dir": repo_dir.path().to_string_lossy(),
+            "brief": "bad session mode",
+            "session": "bogus"
+        }),
+        &assistant_token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(bad_err["error"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("unsupported work dispatch session mode"));
+
+    // 2. Dispatch with session = "fresh" and source = "pr-101".
+    let (status, d1) = bridge_json_request(
+        app.clone(),
+        "POST",
+        &format!("/api/bridge/agents/{assistant_id}/work/dispatch"),
+        json!({
+            "runtime": "codex",
+            "dir": repo_dir.path().to_string_lossy(),
+            "brief": "fresh job",
+            "source": "pr-101",
+            "session": "fresh"
+        }),
+        &assistant_token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(d1["session"], "fresh");
+    let d1_id = d1["id"].as_str().expect("d1 id");
+    poll_work_dispatch_until(app.clone(), d1_id, |d| d["status"] == "done").await;
+
+    // 3. Dispatch with different source "pr-202" and default session "auto".
+    let (status, d2) = json_request(
+        app.clone(),
+        "POST",
+        "/api/work/dispatches",
+        json!({
+            "assistant_agent_id": assistant_id,
+            "runtime": "codex",
+            "dir": repo_dir.path().to_string_lossy(),
+            "brief": "second source job",
+            "source": "pr-202"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(d2["session"], "auto");
+    let d2_id = d2["id"].as_str().expect("d2 id");
+    poll_work_dispatch_until(app.clone(), d2_id, |d| d["status"] == "done").await;
+
+    let recorded_opts = runtime
+        .executed_options
+        .lock()
+        .expect("executed_options")
+        .clone();
+    assert_eq!(
+        recorded_opts,
+        vec![
+            cocli_api::ReplyOptions {
+                scope_tag: Some("pr-101".to_owned()),
+                force_fresh: true,
+                session_mode: Some("fresh".to_owned()),
+            },
+            cocli_api::ReplyOptions {
+                scope_tag: Some("pr-202".to_owned()),
+                force_fresh: false,
+                session_mode: Some("auto".to_owned()),
+            },
+        ]
+    );
+
+    // 4. Bridge self.status returns runtime status + session_bindings.
+    store
+        .upsert_session_binding(cocli_store::UpsertSessionBinding {
+            agent_id: assistant_id,
+            scope_key: "chat".to_owned(),
+            active_session_row_id: None,
+            cli_session_id: Some("cli-abc".to_owned()),
+            config_digest: Some("digest-1".to_owned()),
+            last_scope_tag: None,
+            status: cocli_store::SessionBindingStatus::Active,
+            turn_count: 3,
+            last_context_pct: Some(45),
+            consecutive_failures: 0,
+            tainted: false,
+            pending_rotate_reason: None,
+        })
+        .await
+        .expect("seed binding");
+
+    let (status, self_status) = bridge_json_request(
+        app.clone(),
+        "GET",
+        &format!("/api/bridge/agents/{assistant_id}/self/status"),
+        json!(null),
+        &assistant_token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(self_status["agent_id"], assistant_id.to_string());
+    assert_eq!(self_status["runtime"], "claude");
+    assert_eq!(
+        self_status["session_bindings"][0]["cli_session_id"],
+        "cli-abc"
+    );
+    assert_eq!(self_status["session_bindings"][0]["turn_count"], 3);
+
+    // 5. Bridge self.fork reaches RuntimeService::fork.
+    let (status, fork_resp) = bridge_json_request(
+        app,
+        "POST",
+        &format!("/api/bridge/agents/{assistant_id}/self/fork"),
+        json!({"reason": "context_reset: test"}),
+        &assistant_token,
+    )
+    .await;
+    // WorkTestRuntime inherits default fork() -> Unsupported -> 422 UNPROCESSABLE_ENTITY.
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(fork_resp["error"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("thread fork is not supported"));
 }

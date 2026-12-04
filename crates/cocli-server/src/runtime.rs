@@ -6,7 +6,7 @@ use std::time::{Duration, Instant as StdInstant};
 
 use async_trait::async_trait;
 use cocli_agent::context::{classify_context_pressure, default_backstop_pct, ContextPressureTier};
-use cocli_agent::fork_reason::classify_fork_reason;
+use cocli_agent::fork_reason::{classify_fork_reason, ForkKind};
 use cocli_agent::prompt::{
     build_local_system_prompt, compose_session_bootstrap_prompt, LocalPromptConfig,
     LOCAL_INITIALIZATION_PROMPT,
@@ -16,8 +16,8 @@ use cocli_agent::state::Idle;
 use cocli_agent::watchdog::{WatchdogStore, AUTO_RETRY_MAX};
 use cocli_agent::{AgentActor, AgentMetrics, StartCfg};
 use cocli_api::{
-    LiveEvent, LiveEventSink, McpApplyJournalSink, RuntimeBridgeTokenProvider, RuntimeError,
-    RuntimeForkResult, RuntimeHistoryEvent, RuntimeHistorySink, RuntimeInfo,
+    LiveEvent, LiveEventSink, McpApplyJournalSink, ReplyOptions, RuntimeBridgeTokenProvider,
+    RuntimeError, RuntimeForkResult, RuntimeHistoryEvent, RuntimeHistorySink, RuntimeInfo,
     RuntimeKnowledgeProvider, RuntimeKnowledgeSnapshot, RuntimeMetricsSnapshot,
     RuntimeRecoveryProbeResult, RuntimeRecoveryStatus, RuntimeService, RuntimeSessionStatus,
     RuntimeSkill, RuntimeSkillCompatibility, RuntimeSkillFileContent, RuntimeSkillFileEntry,
@@ -25,7 +25,12 @@ use cocli_api::{
 use cocli_driver_chatrs::ChatrsDriver;
 use cocli_driver_claude::ClaudeDriver;
 use cocli_driver_codex::CodexDriver;
-use cocli_driver_core::types::TurnStatus;
+use cocli_driver_core::session::{
+    evaluate_session_lifecycle, render_handoff_prompt, HandoffMode, HandoffTurn, RotationReason,
+    RuntimeConfigDigest, RuntimeConfigFingerprintInput, SessionErrorClass, SessionHandoff,
+    SessionHealthSnapshot, SessionLifecycleDecision, SessionLifecycleEvent, SessionPolicy,
+};
+use cocli_driver_core::types::{PlatformActionTransport, TurnStatus};
 use cocli_driver_core::{Driver, DriverEvent};
 use cocli_driver_cursor::CursorDriver;
 use cocli_driver_gemini::GeminiDriver;
@@ -38,7 +43,10 @@ use cocli_runtime_pool::{
     initial_oss_runtime_specs, RuntimeCapabilities, RuntimeCatalog, RuntimeCatalogEntry,
     RuntimeProbe, RuntimeRegistry, SystemRuntimeProbe,
 };
-use cocli_store::{Agent, Message, SkillLibraryFile};
+use cocli_store::{
+    Agent, AgentSessionBinding, Message, MessageRole, SessionBindingStatus, SkillLibraryFile,
+    Store, UpsertSessionBinding, WorkDispatchFilter,
+};
 use tokio::sync::{broadcast, mpsc, oneshot, Mutex, RwLock};
 use tokio::time::Instant;
 use uuid::Uuid;
@@ -106,8 +114,10 @@ pub struct LocalRuntimeService {
     config: LocalRuntimeConfig,
     sessions: Mutex<HashMap<Uuid, LocalSessionHandle>>,
     session_locks: Mutex<HashMap<Uuid, Arc<Mutex<()>>>>,
+    pending_handoffs: Mutex<HashMap<(Uuid, String), RotationReason>>,
     metrics: Arc<AgentMetrics>,
     recovery: Arc<Mutex<RecoveryStore>>,
+    session_store: OnceLock<Store>,
     history_sink: OnceLock<Arc<dyn RuntimeHistorySink>>,
     knowledge_provider: OnceLock<Arc<dyn RuntimeKnowledgeProvider>>,
     bridge_token_provider: OnceLock<Arc<dyn RuntimeBridgeTokenProvider>>,
@@ -119,6 +129,7 @@ struct LocalSessionHandle {
     command_tx: mpsc::Sender<LocalSessionCommand>,
     status: Arc<RwLock<RuntimeSessionStatus>>,
     started_at: Arc<RwLock<Instant>>,
+    scope_key: String,
 }
 
 enum LocalSessionCommand {
@@ -139,6 +150,8 @@ enum LocalSessionCommand {
         reply: oneshot::Sender<Result<String, RuntimeError>>,
     },
     Stop {
+        end_reason: String,
+        park_on_stop: bool,
         reply: oneshot::Sender<Result<(), RuntimeError>>,
     },
 }
@@ -189,6 +202,10 @@ struct LocalSessionContext {
     knowledge_provider: Option<Arc<dyn RuntimeKnowledgeProvider>>,
     bridge_token_provider: Option<Arc<dyn RuntimeBridgeTokenProvider>>,
     live_event_sink: Option<Arc<dyn LiveEventSink>>,
+    session_store: Option<Store>,
+    scope_key: String,
+    scope_tag: Option<String>,
+    config_digest: String,
 }
 
 #[derive(Default)]
@@ -250,8 +267,10 @@ impl LocalRuntimeService {
             config,
             sessions: Mutex::new(HashMap::new()),
             session_locks: Mutex::new(HashMap::new()),
+            pending_handoffs: Mutex::new(HashMap::new()),
             metrics: Arc::new(AgentMetrics::default()),
             recovery: Arc::new(Mutex::new(RecoveryStore::new())),
+            session_store: OnceLock::new(),
             history_sink: OnceLock::new(),
             knowledge_provider: OnceLock::new(),
             bridge_token_provider: OnceLock::new(),
@@ -259,14 +278,24 @@ impl LocalRuntimeService {
         }
     }
 
-    async fn spawn_session(&self, agent: &Agent) -> Result<LocalSessionHandle, RuntimeError> {
+    async fn spawn_session(
+        &self,
+        agent: &Agent,
+        scope_key: &str,
+        scope_tag: Option<&str>,
+        config_digest: &str,
+        resume_session: Option<&str>,
+        preserve_binding: Option<&AgentSessionBinding>,
+    ) -> Result<LocalSessionHandle, RuntimeError> {
         let knowledge_provider = self.knowledge_provider.get().cloned();
         let bridge_token_provider = self.bridge_token_provider.get().cloned();
         let live_event_sink = self.live_event_sink.get().cloned();
+        let session_store = self.session_store.get().cloned();
         let running = start_running_actor(
             &self.registry,
             &self.config,
             agent,
+            resume_session,
             knowledge_provider.as_ref(),
             bridge_token_provider.as_ref(),
         )
@@ -292,11 +321,55 @@ impl LocalRuntimeService {
             }
             return Err(error);
         }
+        if let Some(store) = session_store.as_ref() {
+            let active_session_row_id = store
+                .current_agent_session(agent.id)
+                .await
+                .ok()
+                .flatten()
+                .filter(|row| row.launch_id.as_deref() == Some(running.state.launch_id.as_str()))
+                .map(|row| row.id);
+            let cli_session_id = if !running.state.session_id.is_empty() {
+                Some(running.state.session_id.clone())
+            } else {
+                resume_session.map(str::to_owned)
+            };
+            let (turn_count, last_context_pct, consecutive_failures) = match preserve_binding {
+                Some(existing) if resume_session.is_some() => (
+                    existing.turn_count,
+                    existing.last_context_pct,
+                    existing.consecutive_failures,
+                ),
+                _ => (0, None, 0),
+            };
+            if let Err(error) = store
+                .upsert_session_binding(UpsertSessionBinding {
+                    agent_id: agent.id,
+                    scope_key: scope_key.to_owned(),
+                    active_session_row_id,
+                    cli_session_id,
+                    config_digest: Some(config_digest.to_owned()),
+                    last_scope_tag: scope_tag.map(str::to_owned),
+                    status: SessionBindingStatus::Active,
+                    turn_count,
+                    last_context_pct,
+                    consecutive_failures,
+                    tainted: false,
+                    pending_rotate_reason: None,
+                })
+                .await
+            {
+                tracing::warn!(agent_id = %agent.id, %error, "failed to persist active session binding");
+            }
+        }
         let agent_id = agent.id;
         metrics.inc_local_session_started();
         metrics.inc_local_active_sessions();
         let cleanup_status = Arc::clone(&status_for_task);
         let cleanup_metrics = Arc::clone(&metrics);
+        let scope_key_owned = scope_key.to_owned();
+        let scope_tag_owned = scope_tag.map(str::to_owned);
+        let config_digest_owned = config_digest.to_owned();
         tokio::spawn(async move {
             let result = run_local_session(
                 running,
@@ -313,6 +386,10 @@ impl LocalRuntimeService {
                     knowledge_provider,
                     bridge_token_provider,
                     live_event_sink,
+                    session_store,
+                    scope_key: scope_key_owned,
+                    scope_tag: scope_tag_owned,
+                    config_digest: config_digest_owned,
                 },
             )
             .await;
@@ -333,6 +410,7 @@ impl LocalRuntimeService {
             command_tx,
             status,
             started_at,
+            scope_key: scope_key.to_owned(),
         })
     }
 
@@ -345,24 +423,300 @@ impl LocalRuntimeService {
         )
     }
 
-    async fn session_handle(&self, agent: &Agent) -> Result<LocalSessionHandle, RuntimeError> {
-        if let Some(handle) = self.live_session(agent.id).await {
-            self.refresh_runtime_knowledge(agent).await?;
-            self.metrics.inc_local_session_reused();
-            return Ok(handle);
+    async fn stop_locked_with_reason(
+        &self,
+        agent_id: Uuid,
+        end_reason: &str,
+        park_on_stop: bool,
+    ) -> Result<(), RuntimeError> {
+        let Some(handle) = self.sessions.lock().await.get(&agent_id).cloned() else {
+            return Ok(());
+        };
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if handle
+            .command_tx
+            .send(LocalSessionCommand::Stop {
+                end_reason: end_reason.to_owned(),
+                park_on_stop,
+                reply: reply_tx,
+            })
+            .await
+            .is_err()
+        {
+            self.live_session(agent_id).await;
+            return Err(RuntimeError::NotFound(
+                "agent runtime session exited".to_owned(),
+            ));
         }
+        let result = match tokio::time::timeout(stop_reply_timeout(), reply_rx).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(RuntimeError::NotFound(
+                "agent runtime stop reply channel closed".to_owned(),
+            )),
+            Err(_) => Err(RuntimeError::Delivery(
+                "agent runtime stop timed out".to_owned(),
+            )),
+        };
+        if result.is_ok() {
+            let mut sessions = self.sessions.lock().await;
+            if sessions
+                .get(&agent_id)
+                .is_some_and(|registered| registered.command_tx.same_channel(&handle.command_tx))
+            {
+                sessions.remove(&agent_id);
+            }
+        }
+        result
+    }
 
+    async fn session_handle_for_delivery(
+        &self,
+        agent: &Agent,
+        options: &ReplyOptions,
+    ) -> Result<(LocalSessionHandle, Option<RotationReason>), RuntimeError> {
         let start_lock = self.session_lock(agent.id).await;
         let _guard = start_lock.lock().await;
-        if let Some(handle) = self.live_session(agent.id).await {
-            self.refresh_runtime_knowledge(agent).await?;
-            self.metrics.inc_local_session_reused();
-            return Ok(handle);
+
+        let (scope_key, scope_tag) = scope_key_and_tag(agent, options);
+        let policy = policy_for_agent(agent, scope_tag.as_deref());
+        let config_digest = agent_config_digest(&self.config, agent);
+
+        let mut live_handle = self.live_session(agent.id).await;
+        if let Some(handle) = live_handle.as_ref() {
+            if handle.scope_key != scope_key {
+                let old_scope = handle.scope_key.clone();
+                self.stop_locked_with_reason(agent.id, "idle_hibernate", true)
+                    .await?;
+                if let Some(store) = self.session_store.get() {
+                    let _ = store.park_session_binding(agent.id, &old_scope).await;
+                }
+                live_handle = None;
+            }
         }
 
-        let handle = self.spawn_session(agent).await?;
+        let Some(store) = self.session_store.get().cloned() else {
+            let pending_reason = self
+                .pending_handoffs
+                .lock()
+                .await
+                .remove(&(agent.id, scope_key.clone()));
+            if options.force_fresh {
+                if live_handle.is_some() {
+                    self.stop_locked_with_reason(
+                        agent.id,
+                        RotationReason::ExplicitFresh.as_str(),
+                        false,
+                    )
+                    .await?;
+                }
+                let handle = self
+                    .spawn_session(
+                        agent,
+                        &scope_key,
+                        scope_tag.as_deref(),
+                        &config_digest,
+                        None,
+                        None,
+                    )
+                    .await?;
+                self.sessions.lock().await.insert(agent.id, handle.clone());
+                let handoff_reason = if !agent.is_worker {
+                    Some(RotationReason::ExplicitFresh)
+                } else {
+                    None
+                };
+                return Ok((handle, handoff_reason));
+            }
+            if let Some(handle) = live_handle {
+                self.refresh_runtime_knowledge(agent).await?;
+                self.metrics.inc_local_session_reused();
+                return Ok((handle, pending_reason));
+            }
+            let handle = self
+                .spawn_session(
+                    agent,
+                    &scope_key,
+                    scope_tag.as_deref(),
+                    &config_digest,
+                    None,
+                    None,
+                )
+                .await?;
+            self.sessions.lock().await.insert(agent.id, handle.clone());
+            return Ok((handle, pending_reason));
+        };
+
+        let binding = store
+            .get_session_binding(agent.id, &scope_key)
+            .await
+            .map_err(|error| RuntimeError::Delivery(format!("load session binding: {error}")))?;
+
+        let snapshot = build_health_snapshot(
+            binding.as_ref(),
+            &config_digest,
+            scope_tag.as_deref(),
+            chrono::Utc::now(),
+        );
+        let mut decision = evaluate_session_lifecycle(
+            &snapshot,
+            &policy,
+            SessionLifecycleEvent::BeforeDeliver {
+                force_fresh: options.force_fresh,
+            },
+        );
+        if matches!(decision, SessionLifecycleDecision::KeepLive) && !options.force_fresh {
+            if let Some(pending) = binding
+                .as_ref()
+                .filter(|b| b.status != SessionBindingStatus::Retired)
+                .and_then(|b| b.pending_rotate_reason.as_deref())
+                .and_then(parse_rotation_reason)
+            {
+                decision = SessionLifecycleDecision::RotateFresh { reason: pending };
+            }
+        }
+
+        if let SessionLifecycleDecision::RotateFresh { reason } = decision {
+            if live_handle.is_some() {
+                self.stop_locked_with_reason(agent.id, reason.as_str(), false)
+                    .await?;
+            }
+            let _ = store
+                .retire_session_binding(agent.id, &scope_key, reason.as_str())
+                .await
+                .map_err(|error| {
+                    RuntimeError::Delivery(format!("retire session binding: {error}"))
+                })?;
+            let _ = self
+                .pending_handoffs
+                .lock()
+                .await
+                .remove(&(agent.id, scope_key.clone()));
+            let handle = self
+                .spawn_session(
+                    agent,
+                    &scope_key,
+                    scope_tag.as_deref(),
+                    &config_digest,
+                    None,
+                    None,
+                )
+                .await?;
+            self.sessions.lock().await.insert(agent.id, handle.clone());
+            let handoff_reason = if eligible_for_handoff(agent, scope_tag.as_deref(), reason) {
+                Some(reason)
+            } else {
+                None
+            };
+            return Ok((handle, handoff_reason));
+        }
+
+        let pending_reason = self
+            .pending_handoffs
+            .lock()
+            .await
+            .remove(&(agent.id, scope_key.clone()));
+
+        if let Some(handle) = live_handle {
+            self.refresh_runtime_knowledge(agent).await?;
+            self.metrics.inc_local_session_reused();
+            return Ok((handle, pending_reason));
+        }
+
+        let driver_supports_resume = self
+            .registry
+            .get(&agent.runtime)
+            .map(|driver| driver.supports_cross_turn_resume())
+            .unwrap_or(true);
+
+        let resume_candidate = binding
+            .as_ref()
+            .filter(|b| b.status == SessionBindingStatus::Parked)
+            .and_then(|b| b.cli_session_id.as_deref())
+            .map(str::trim)
+            .filter(|sid| !sid.is_empty() && driver_supports_resume)
+            .map(str::to_owned);
+
+        if let Some(resume_id) = resume_candidate {
+            match self
+                .spawn_session(
+                    agent,
+                    &scope_key,
+                    scope_tag.as_deref(),
+                    &config_digest,
+                    Some(&resume_id),
+                    binding.as_ref(),
+                )
+                .await
+            {
+                Ok(handle) => {
+                    self.sessions.lock().await.insert(agent.id, handle.clone());
+                    return Ok((handle, pending_reason));
+                }
+                Err(error)
+                    if is_resume_fallback_error(
+                        self.registry.get(&agent.runtime).as_deref(),
+                        &error.to_string(),
+                    ) =>
+                {
+                    tracing::warn!(
+                        agent_id = %agent.id,
+                        scope_key = %scope_key,
+                        resume_session = %resume_id,
+                        %error,
+                        "resume rejected; falling back once to fresh session with handoff"
+                    );
+                    let _ = store
+                        .retire_session_binding(
+                            agent.id,
+                            &scope_key,
+                            RotationReason::ResumeRejected.as_str(),
+                        )
+                        .await;
+                    let handle = self
+                        .spawn_session(
+                            agent,
+                            &scope_key,
+                            scope_tag.as_deref(),
+                            &config_digest,
+                            None,
+                            None,
+                        )
+                        .await?;
+                    self.sessions.lock().await.insert(agent.id, handle.clone());
+                    let handoff_reason = if eligible_for_handoff(
+                        agent,
+                        scope_tag.as_deref(),
+                        RotationReason::ResumeRejected,
+                    ) {
+                        Some(RotationReason::ResumeRejected)
+                    } else {
+                        None
+                    };
+                    return Ok((handle, handoff_reason));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+
+        let retired_reason = binding
+            .as_ref()
+            .filter(|b| b.status == SessionBindingStatus::Retired)
+            .and_then(|b| b.pending_rotate_reason.as_deref())
+            .and_then(parse_rotation_reason)
+            .filter(|reason| eligible_for_handoff(agent, scope_tag.as_deref(), *reason));
+
+        let handle = self
+            .spawn_session(
+                agent,
+                &scope_key,
+                scope_tag.as_deref(),
+                &config_digest,
+                None,
+                None,
+            )
+            .await?;
         self.sessions.lock().await.insert(agent.id, handle.clone());
-        Ok(handle)
+        Ok((handle, pending_reason.or(retired_reason)))
     }
 
     async fn live_session(&self, agent_id: Uuid) -> Option<LocalSessionHandle> {
@@ -389,13 +743,224 @@ impl LocalRuntimeService {
         status
     }
 
+    async fn build_handoff_context(
+        &self,
+        agent: &Agent,
+        options: &ReplyOptions,
+        reason: RotationReason,
+        current_message_id: Uuid,
+    ) -> Vec<DeliveryMessage> {
+        let Some(store) = self.session_store.get() else {
+            return Vec::new();
+        };
+        let transport = self
+            .registry
+            .get(&agent.runtime)
+            .map(|driver| driver.platform_action_transport())
+            .unwrap_or(PlatformActionTransport::Mcp);
+        let scope_tag = options
+            .scope_tag
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+
+        let (handoff, max_chars) = if !agent.is_worker {
+            let working_state = store
+                .get_working_state(agent.id)
+                .await
+                .ok()
+                .flatten()
+                .map(|ws| {
+                    let mut lines = vec![ws.summary.trim().to_owned()];
+                    if let Some(ch) = ws
+                        .channel_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        lines.push(format!("Channel: {ch}"));
+                    }
+                    if let Some(num) = ws.task_number {
+                        lines.push(format!("Task: #{num}"));
+                    }
+                    if let Some(hint) = ws
+                        .next_step_hint
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        lines.push(format!("Next step: {hint}"));
+                    }
+                    lines.join("\n")
+                });
+
+            let is_default_assistant = store
+                .assistant_agent_id()
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|id| id == agent.id);
+            let active_dispatches = if is_default_assistant {
+                store
+                    .list_work_dispatches(WorkDispatchFilter {
+                        assistant_agent_id: Some(agent.id),
+                        status: None,
+                        dir: None,
+                        limit: 3,
+                    })
+                    .await
+                    .ok()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|dispatch| {
+                        format!(
+                            "[{}] {} @ {}: {}",
+                            dispatch.status.as_str(),
+                            dispatch.runtime,
+                            dispatch.dir,
+                            truncate_preview(&dispatch.brief, 120)
+                        )
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+            let mut turns = store
+                .list_message_page(agent.channel_id, 9, None, None)
+                .await
+                .ok()
+                .unwrap_or_default();
+            turns.retain(|msg| msg.id != current_message_id);
+            if turns.len() > 8 {
+                turns = turns.split_off(turns.len() - 8);
+            }
+            let recent_turns = turns
+                .into_iter()
+                .map(|msg| {
+                    let sender = match msg.role {
+                        MessageRole::User => "user".to_owned(),
+                        MessageRole::Assistant => {
+                            if msg.agent_id == Some(agent.id) {
+                                agent.name.clone()
+                            } else if let Some(id) = msg.agent_id {
+                                format!("agent:{id}")
+                            } else {
+                                "assistant".to_owned()
+                            }
+                        }
+                    };
+                    HandoffTurn {
+                        sender,
+                        text: msg.content,
+                    }
+                })
+                .collect();
+
+            let memory_md_path = self
+                .config
+                .workspace_root
+                .join(agent.id.to_string())
+                .join("MEMORY.md");
+            let file_hint = tokio::fs::read_to_string(&memory_md_path)
+                .await
+                .ok()
+                .map(|raw| raw.trim().to_owned())
+                .filter(|raw| !raw.is_empty());
+            let memory_hint = if file_hint.is_some() {
+                file_hint
+            } else if let Some(provider) = self.knowledge_provider.get() {
+                provider
+                    .snapshot(agent)
+                    .await
+                    .ok()
+                    .map(|snap| snap.agent_index.trim().to_owned())
+                    .filter(|idx| !idx.is_empty())
+            } else {
+                None
+            };
+
+            (
+                SessionHandoff {
+                    mode: HandoffMode::ConversationResume,
+                    reason,
+                    working_state,
+                    active_dispatches,
+                    recent_turns,
+                    memory_hint,
+                },
+                6_000,
+            )
+        } else {
+            let Some(source) = scope_tag else {
+                return Vec::new();
+            };
+            let dispatches = store
+                .list_recent_worker_dispatches_for_source(agent.id, source, 2)
+                .await
+                .ok()
+                .unwrap_or_default();
+            if dispatches.is_empty() {
+                return Vec::new();
+            }
+            let active_dispatches = dispatches
+                .into_iter()
+                .map(|dispatch| {
+                    let outcome = dispatch
+                        .result_summary
+                        .as_deref()
+                        .or(dispatch.error_detail.as_deref())
+                        .unwrap_or("(no summary)");
+                    format!(
+                        "[{}] {} -> {}",
+                        dispatch.status.as_str(),
+                        truncate_preview(&dispatch.brief, 100),
+                        truncate_preview(outcome, 160)
+                    )
+                })
+                .collect();
+            (
+                SessionHandoff {
+                    mode: HandoffMode::WorkRecap,
+                    reason,
+                    working_state: None,
+                    active_dispatches,
+                    recent_turns: Vec::new(),
+                    memory_hint: None,
+                },
+                2_000,
+            )
+        };
+
+        let rendered = render_handoff_prompt(&handoff, transport, max_chars);
+        if rendered.trim().is_empty() {
+            return Vec::new();
+        }
+        vec![DeliveryMessage {
+            channel_id: agent.channel_id,
+            channel_name: "system".to_owned(),
+            sender_name: "session_handoff".to_owned(),
+            sender_type: "system".to_owned(),
+            content: rendered,
+            ..Default::default()
+        }]
+    }
+
     async fn run_reply(
         &self,
         agent: &Agent,
         message: &Message,
         accepted: Option<oneshot::Sender<()>>,
+        options: ReplyOptions,
     ) -> Result<String, RuntimeError> {
-        let handle = self.session_handle(agent).await?;
+        let (handle, handoff_reason) = self.session_handle_for_delivery(agent, &options).await?;
+        let context = match handoff_reason {
+            Some(reason) => {
+                self.build_handoff_context(agent, &options, reason, message.id)
+                    .await
+            }
+            None => Vec::new(),
+        };
         let (sender_type, sender_name) = match message.role {
             cocli_store::MessageRole::User => ("user".to_owned(), "user".to_owned()),
             cocli_store::MessageRole::Assistant => {
@@ -420,6 +985,7 @@ impl LocalRuntimeService {
                 timestamp: message.created_at.to_rfc3339(),
                 ..Default::default()
             },
+            context,
             ..Default::default()
         };
         let (reply_tx, reply_rx) = oneshot::channel();
@@ -464,12 +1030,17 @@ impl RuntimeService for LocalRuntimeService {
         let _ = self.live_event_sink.set(sink);
     }
 
+    fn set_session_store(&self, store: Store) {
+        let _ = self.session_store.set(store);
+    }
+
     async fn list(&self) -> Vec<RuntimeInfo> {
         self.catalog.clone()
     }
 
     async fn reply(&self, agent: &Agent, message: &Message) -> Result<String, RuntimeError> {
-        self.run_reply(agent, message, None).await
+        self.run_reply(agent, message, None, ReplyOptions::default())
+            .await
     }
 
     async fn reply_tracked(
@@ -478,51 +1049,49 @@ impl RuntimeService for LocalRuntimeService {
         message: &Message,
         accepted: oneshot::Sender<()>,
     ) -> Result<String, RuntimeError> {
-        self.run_reply(agent, message, Some(accepted)).await
+        self.run_reply(agent, message, Some(accepted), ReplyOptions::default())
+            .await
+    }
+
+    async fn reply_with_options(
+        &self,
+        agent: &Agent,
+        message: &Message,
+        options: ReplyOptions,
+    ) -> Result<String, RuntimeError> {
+        self.run_reply(agent, message, None, options).await
+    }
+
+    async fn reply_tracked_with_options(
+        &self,
+        agent: &Agent,
+        message: &Message,
+        accepted: oneshot::Sender<()>,
+        options: ReplyOptions,
+    ) -> Result<String, RuntimeError> {
+        self.run_reply(agent, message, Some(accepted), options)
+            .await
     }
 
     async fn start(&self, agent: &Agent) -> Result<RuntimeSessionStatus, RuntimeError> {
-        let handle = self.session_handle(agent).await?;
+        let (handle, handoff_reason) = self
+            .session_handle_for_delivery(agent, &ReplyOptions::default())
+            .await?;
+        if let Some(reason) = handoff_reason {
+            let (scope_key, _) = scope_key_and_tag(agent, &ReplyOptions::default());
+            self.pending_handoffs
+                .lock()
+                .await
+                .insert((agent.id, scope_key), reason);
+        }
         Ok(Self::snapshot(&handle).await)
     }
 
     async fn stop(&self, agent_id: Uuid) -> Result<(), RuntimeError> {
         let stop_lock = self.session_lock(agent_id).await;
         let _guard = stop_lock.lock().await;
-        let Some(handle) = self.sessions.lock().await.get(&agent_id).cloned() else {
-            return Ok(());
-        };
-        let (reply_tx, reply_rx) = oneshot::channel();
-        if handle
-            .command_tx
-            .send(LocalSessionCommand::Stop { reply: reply_tx })
+        self.stop_locked_with_reason(agent_id, "manual_stop", true)
             .await
-            .is_err()
-        {
-            self.live_session(agent_id).await;
-            return Err(RuntimeError::NotFound(
-                "agent runtime session exited".to_owned(),
-            ));
-        }
-        let result = match tokio::time::timeout(stop_reply_timeout(), reply_rx).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(RuntimeError::NotFound(
-                "agent runtime stop reply channel closed".to_owned(),
-            )),
-            Err(_) => Err(RuntimeError::Delivery(
-                "agent runtime stop timed out".to_owned(),
-            )),
-        };
-        if result.is_ok() {
-            let mut sessions = self.sessions.lock().await;
-            if sessions
-                .get(&agent_id)
-                .is_some_and(|registered| registered.command_tx.same_channel(&handle.command_tx))
-            {
-                sessions.remove(&agent_id);
-            }
-        }
-        result
     }
 
     async fn cancel(&self, agent_id: Uuid) -> Result<(), RuntimeError> {
@@ -555,37 +1124,113 @@ impl RuntimeService for LocalRuntimeService {
     }
 
     async fn fork(&self, agent: &Agent, reason: &str) -> Result<RuntimeForkResult, RuntimeError> {
-        let handle = self.session_handle(agent).await?;
-        let status = Self::snapshot(&handle).await;
-        if status.active_turn {
-            return Err(RuntimeError::Busy(
-                "cannot fork while a turn is active".to_owned(),
-            ));
+        let fork_kind = classify_fork_reason(reason);
+        let (scope_key, scope_tag) = scope_key_and_tag(agent, &ReplyOptions::default());
+        let config_digest = agent_config_digest(&self.config, agent);
+
+        if fork_kind == ForkKind::Manual {
+            let (handle, _) = self
+                .session_handle_for_delivery(agent, &ReplyOptions::default())
+                .await?;
+            let status = Self::snapshot(&handle).await;
+            if status.active_turn {
+                return Err(RuntimeError::Busy(
+                    "cannot fork while a turn is active".to_owned(),
+                ));
+            }
+            if status.supports_thread_fork {
+                let (reply_tx, reply_rx) = oneshot::channel();
+                handle
+                    .command_tx
+                    .send(LocalSessionCommand::Fork { reply: reply_tx })
+                    .await
+                    .map_err(|_| {
+                        RuntimeError::NotFound("agent runtime session exited".to_owned())
+                    })?;
+                let fork_id = reply_rx.await.map_err(|_| {
+                    RuntimeError::NotFound("thread fork reply channel closed".to_owned())
+                })??;
+                if let Some(store) = self.session_store.get() {
+                    let active_session_row_id = store
+                        .current_agent_session(agent.id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|row| row.id);
+                    let _ = store
+                        .upsert_session_binding(UpsertSessionBinding {
+                            agent_id: agent.id,
+                            scope_key,
+                            active_session_row_id,
+                            cli_session_id: Some(fork_id.clone()),
+                            config_digest: Some(config_digest),
+                            last_scope_tag: scope_tag,
+                            status: SessionBindingStatus::Active,
+                            turn_count: 0,
+                            last_context_pct: None,
+                            consecutive_failures: 0,
+                            tainted: false,
+                            pending_rotate_reason: None,
+                        })
+                        .await;
+                }
+                return Ok(RuntimeForkResult {
+                    fork_id,
+                    native: true,
+                });
+            }
         }
 
-        if status.supports_thread_fork {
-            let (reply_tx, reply_rx) = oneshot::channel();
-            handle
-                .command_tx
-                .send(LocalSessionCommand::Fork { reply: reply_tx })
-                .await
-                .map_err(|_| RuntimeError::NotFound("agent runtime session exited".to_owned()))?;
-            let fork_id = reply_rx.await.map_err(|_| {
-                RuntimeError::NotFound("thread fork reply channel closed".to_owned())
-            })??;
-            return Ok(RuntimeForkResult {
-                fork_id,
-                native: true,
-            });
+        let start_lock = self.session_lock(agent.id).await;
+        let _guard = start_lock.lock().await;
+        if let Some(handle) = self.live_session(agent.id).await {
+            let status = Self::snapshot(&handle).await;
+            if status.active_turn {
+                return Err(RuntimeError::Busy(
+                    "cannot fork while a turn is active".to_owned(),
+                ));
+            }
+            self.stop_locked_with_reason(
+                agent.id,
+                RotationReason::ExplicitReset.as_str(),
+                false,
+            )
+            .await?;
         }
-
+        if let Some(store) = self.session_store.get() {
+            let _ = store
+                .retire_session_binding(
+                    agent.id,
+                    &scope_key,
+                    RotationReason::ExplicitReset.as_str(),
+                )
+                .await;
+        }
         tracing::info!(
             agent_id = %agent.id,
-            fork_kind = ?classify_fork_reason(reason),
+            ?fork_kind,
             "restarting local runtime with fresh context for thread fork"
         );
-        self.stop(agent.id).await?;
-        let restarted = self.session_handle(agent).await?;
+        let restarted = self
+            .spawn_session(
+                agent,
+                &scope_key,
+                scope_tag.as_deref(),
+                &config_digest,
+                None,
+                None,
+            )
+            .await?;
+        self.sessions
+            .lock()
+            .await
+            .insert(agent.id, restarted.clone());
+        if !agent.is_worker {
+            self.pending_handoffs
+                .lock()
+                .await
+                .insert((agent.id, scope_key), RotationReason::ExplicitReset);
+        }
         let restarted_status = Self::snapshot(&restarted).await;
         Ok(RuntimeForkResult {
             fork_id: if restarted_status.session_id.is_empty() {
@@ -800,7 +1445,10 @@ impl RuntimeService for LocalRuntimeService {
 
         self.metrics.inc_recovery_probe_scheduled();
         self.stop(agent.id).await?;
-        match self.session_handle(agent).await {
+        match self
+            .session_handle_for_delivery(agent, &ReplyOptions::default())
+            .await
+        {
             Ok(_) => {
                 let mut recovery = self.recovery.lock().await;
                 recovery.clear(&agent_id);
@@ -1015,6 +1663,7 @@ async fn start_running_actor(
     registry: &Arc<RuntimeRegistry>,
     config: &LocalRuntimeConfig,
     agent: &Agent,
+    resume_session: Option<&str>,
     knowledge_provider: Option<&Arc<dyn RuntimeKnowledgeProvider>>,
     bridge_token_provider: Option<&Arc<dyn RuntimeBridgeTokenProvider>>,
 ) -> Result<AgentActor<cocli_agent::state::Running>, RuntimeError> {
@@ -1072,7 +1721,7 @@ async fn start_running_actor(
         channel_name: String::new(),
         model: model.to_owned(),
         launch_id: Uuid::new_v4().to_string(),
-        resume_session: None,
+        resume_session: resume_session.map(str::to_owned),
         system_prompt,
         initial_prompt,
         env_vars: HashMap::new(),
@@ -1169,6 +1818,7 @@ async fn restart_with_watchdog(
             registry,
             config,
             agent,
+            None,
             knowledge_provider,
             bridge_token_provider,
         )
@@ -1246,6 +1896,7 @@ async fn recover_from_quota(
             registry,
             config,
             agent,
+            None,
             knowledge_provider,
             bridge_token_provider,
         )
@@ -1304,7 +1955,7 @@ fn reject_command_during_recovery(command: Option<LocalSessionCommand>) -> bool 
             )));
             false
         }
-        Some(LocalSessionCommand::Stop { reply }) => {
+        Some(LocalSessionCommand::Stop { reply, .. }) => {
             let _ = reply.send(Ok(()));
             true
         }
@@ -1485,6 +2136,10 @@ async fn run_local_session(
         knowledge_provider,
         bridge_token_provider,
         live_event_sink,
+        session_store,
+        scope_key,
+        scope_tag,
+        config_digest,
     } = context;
     let turn_idle_timeout = config.turn_idle_timeout;
     let turn_max_duration = config.turn_max_duration;
@@ -1633,7 +2288,11 @@ async fn run_local_session(
                     }
                     let _ = reply.send(result);
                 }
-                Some(LocalSessionCommand::Stop { reply }) => {
+                Some(LocalSessionCommand::Stop {
+                    end_reason,
+                    park_on_stop,
+                    reply,
+                }) => {
                     let had_active_turn = active.is_some();
                     if let Some(turn) = active.as_mut() {
                         persist_history!(record_aborted_turn(
@@ -1651,12 +2310,28 @@ async fn run_local_session(
                         }
                         metrics.inc_local_turn_cancelled();
                     }
+                    if let Some(store) = session_store.as_ref() {
+                        if had_active_turn {
+                            record_binding_turn_outcome(
+                                store,
+                                &agent,
+                                &scope_key,
+                                scope_tag.as_deref(),
+                                &config_digest,
+                                true,
+                                None,
+                            )
+                            .await;
+                        } else if park_on_stop {
+                            let _ = store.park_session_binding(agent.id, &scope_key).await;
+                        }
+                    }
                     persist_history!(record_session_end(
                         &history_sink,
                         &agent,
                         &running,
                         &totals,
-                        "manual_stop",
+                        &end_reason,
                     ));
                     running.stop(true).await.map_err(RuntimeError::Delivery)?;
                     if had_active_turn {
@@ -1681,6 +2356,22 @@ async fn run_local_session(
                             "runtime command channel closed during active turn",
                         ));
                     }
+                    if let Some(store) = session_store.as_ref() {
+                        if had_active_turn {
+                            record_binding_turn_outcome(
+                                store,
+                                &agent,
+                                &scope_key,
+                                scope_tag.as_deref(),
+                                &config_digest,
+                                true,
+                                None,
+                            )
+                            .await;
+                        } else {
+                            let _ = store.park_session_binding(agent.id, &scope_key).await;
+                        }
+                    }
                     persist_history!(record_session_end(
                         &history_sink,
                         &agent,
@@ -1702,7 +2393,19 @@ async fn run_local_session(
             event = running.state.event_rx.recv(), if event_rx_live => match note_turn_activity(&mut active, event) {
                 Some(DriverEvent::SessionStarted { session_id }) => {
                     running.state.session_id.clone_from(&session_id);
-                    status.write().await.session_id = session_id;
+                    status.write().await.session_id = session_id.clone();
+                    if let Some(store) = session_store.as_ref() {
+                        if !session_id.is_empty() {
+                            let _ = store
+                                .update_session_binding_identity(
+                                    agent.id,
+                                    &scope_key,
+                                    Some(&session_id),
+                                    None,
+                                )
+                                .await;
+                        }
+                    }
                 }
                 Some(DriverEvent::ThinkingDelta { text }) => {
                     if let Some(turn) = active.as_mut() {
@@ -1912,15 +2615,23 @@ async fn run_local_session(
                     input_tokens,
                     output_tokens,
                     cost_usd,
+                    cache_creation_tokens,
+                    cache_read_tokens,
                     context_window_tokens,
                     ..
                 }) => {
-                    update_context_status(
+                    let effective_input_tokens = running.state.driver.context_occupancy_tokens(
+                        input_tokens,
+                        cache_creation_tokens,
+                        cache_read_tokens,
+                    );
+                    let context_pct = update_context_status(
                         &status,
                         &running,
-                        input_tokens,
+                        effective_input_tokens,
                         context_window_tokens,
-                    ).await;
+                    )
+                    .await;
                     match &turn_status {
                         TurnStatus::Failed => metrics.inc_local_turn_failed(),
                         TurnStatus::Cancelled => metrics.inc_local_turn_cancelled(),
@@ -2001,6 +2712,20 @@ async fn run_local_session(
                             ),
                         )
                         .await;
+                        if let Some(store) = session_store.as_ref() {
+                            let failed =
+                                matches!(turn_status, TurnStatus::Failed | TurnStatus::Cancelled);
+                            record_binding_turn_outcome(
+                                store,
+                                &agent,
+                                &scope_key,
+                                scope_tag.as_deref(),
+                                &config_digest,
+                                failed,
+                                context_pct,
+                            )
+                            .await;
+                        }
                         let mut turn = active.take().expect("active turn remains after persistence");
                         if let Some(reply) = turn.reply.take() {
                             let result = completed_turn_result(
@@ -2110,6 +2835,18 @@ async fn run_local_session(
                                 turn,
                                 &error,
                             ));
+                            if let Some(store) = session_store.as_ref() {
+                                record_binding_turn_outcome(
+                                    store,
+                                    &agent,
+                                    &scope_key,
+                                    scope_tag.as_deref(),
+                                    &config_digest,
+                                    true,
+                                    None,
+                                )
+                                .await;
+                            }
                             let mut turn =
                                 active.take().expect("active turn remains after persistence");
                             if let Some(reply) = turn.reply.take() {
@@ -2178,6 +2915,18 @@ async fn run_local_session(
                             turn,
                             &error,
                         ));
+                        if let Some(store) = session_store.as_ref() {
+                            record_binding_turn_outcome(
+                                store,
+                                &agent,
+                                &scope_key,
+                                scope_tag.as_deref(),
+                                &config_digest,
+                                true,
+                                None,
+                            )
+                            .await;
+                        }
                         let mut turn =
                             active.take().expect("active turn remains after persistence");
                         if let Some(reply) = turn.reply.take() {
@@ -2261,6 +3010,21 @@ async fn run_local_session(
                         reason,
                     ));
                 }
+                if let Some(store) = session_store.as_ref() {
+                    record_binding_turn_outcome(
+                        store,
+                        &agent,
+                        &scope_key,
+                        scope_tag.as_deref(),
+                        &config_digest,
+                        true,
+                        None,
+                    )
+                    .await;
+                    let _ = store
+                        .retire_session_binding(agent.id, &scope_key, RotationReason::Tainted.as_str())
+                        .await;
+                }
                 persist_history!(record_session_end(
                     &history_sink,
                     &agent,
@@ -2288,9 +3052,9 @@ async fn run_local_session(
 async fn update_context_status(
     status: &RwLock<RuntimeSessionStatus>,
     running: &AgentActor<cocli_agent::state::Running>,
-    input_tokens: u64,
+    effective_input_tokens: u64,
     event_context_window_tokens: u64,
-) {
+) -> Option<u8> {
     let context_window_tokens = if event_context_window_tokens > 0 {
         event_context_window_tokens
     } else {
@@ -2308,16 +3072,202 @@ async fn update_context_status(
         _ => ContextPressureTier::Healthy,
     };
     let pressure = classify_context_pressure(
-        input_tokens,
+        effective_input_tokens,
         window_i32,
         previous_tier,
         default_backstop_pct(window_i32),
     );
-    state.input_tokens = input_tokens;
+    state.input_tokens = effective_input_tokens;
     state.context_window_tokens = context_window_tokens;
     state.context_util_pct = pressure.util_pct;
     pressure.tier.as_str().clone_into(&mut state.tier);
     state.fork_suggested = pressure.fork_suggested;
+    if context_window_tokens > 0 && effective_input_tokens > 0 {
+        Some((pressure.util_pct * 100.0).round().clamp(0.0, 100.0) as u8)
+    } else {
+        None
+    }
+}
+
+fn scope_key_and_tag(agent: &Agent, options: &ReplyOptions) -> (String, Option<String>) {
+    if !agent.is_worker {
+        return ("chat".to_owned(), None);
+    }
+    let tag = options
+        .scope_tag
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let scope_key = match tag.as_deref() {
+        Some(source) => format!("work:{source}"),
+        None => "work:default".to_owned(),
+    };
+    (scope_key, tag)
+}
+
+fn policy_for_agent(agent: &Agent, scope_tag: Option<&str>) -> SessionPolicy {
+    if agent.is_worker {
+        SessionPolicy::work_slot_default(scope_tag.is_some())
+    } else {
+        SessionPolicy::conversation_default()
+    }
+}
+
+fn agent_config_digest(config: &LocalRuntimeConfig, agent: &Agent) -> String {
+    let default_dir = config.workspace_root.join(agent.id.to_string());
+    let working_dir = agent
+        .work_dir
+        .as_deref()
+        .unwrap_or_else(|| default_dir.to_str().unwrap_or_default());
+    RuntimeConfigDigest::compute(&RuntimeConfigFingerprintInput {
+        runtime: &agent.runtime,
+        model: agent.model.as_deref().unwrap_or_default(),
+        working_dir,
+        permission_mode: &agent.permission_mode,
+        mcp_hash: "",
+        prompt_fingerprint: agent.instructions.as_deref().unwrap_or_default(),
+    })
+    .into_inner()
+}
+
+fn build_health_snapshot(
+    binding: Option<&AgentSessionBinding>,
+    current_config_digest: &str,
+    current_scope_tag: Option<&str>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> SessionHealthSnapshot {
+    let now_ms = now.timestamp_millis().max(0) as u64;
+    let Some(binding) = binding else {
+        return SessionHealthSnapshot {
+            current_config_digest: current_config_digest.to_owned(),
+            host_matches: true,
+            current_scope_tag: current_scope_tag.map(str::to_owned),
+            now_ms,
+            ..SessionHealthSnapshot::default()
+        };
+    };
+    let cli_session_id = if binding.status == SessionBindingStatus::Retired {
+        None
+    } else {
+        binding.cli_session_id.clone()
+    };
+    SessionHealthSnapshot {
+        cli_session_id,
+        config_digest: binding.config_digest.clone(),
+        current_config_digest: current_config_digest.to_owned(),
+        host_matches: true,
+        last_scope_tag: binding.last_scope_tag.clone(),
+        current_scope_tag: current_scope_tag.map(str::to_owned),
+        turn_count: binding.turn_count,
+        last_context_pct: binding.last_context_pct,
+        consecutive_failures: binding.consecutive_failures,
+        tainted: binding.tainted,
+        created_at_ms: binding.created_at.timestamp_millis().max(0) as u64,
+        last_active_at_ms: binding.last_active_at.timestamp_millis().max(0) as u64,
+        now_ms,
+    }
+}
+
+fn parse_rotation_reason(raw: &str) -> Option<RotationReason> {
+    match raw.trim() {
+        "scope_switched" => Some(RotationReason::ScopeSwitched),
+        "explicit_fresh" => Some(RotationReason::ExplicitFresh),
+        "context_pressure" => Some(RotationReason::ContextPressure),
+        "turn_limit_reached" => Some(RotationReason::TurnLimitReached),
+        "idle_expired" => Some(RotationReason::IdleExpired),
+        "session_age_expired" => Some(RotationReason::SessionAgeExpired),
+        "config_drift" => Some(RotationReason::ConfigDrift),
+        "consecutive_failures" => Some(RotationReason::ConsecutiveFailures),
+        "tainted" => Some(RotationReason::Tainted),
+        "host_migrated" => Some(RotationReason::HostMigrated),
+        "resume_rejected" => Some(RotationReason::ResumeRejected),
+        "explicit_reset" => Some(RotationReason::ExplicitReset),
+        _ => None,
+    }
+}
+
+fn eligible_for_handoff(agent: &Agent, scope_tag: Option<&str>, reason: RotationReason) -> bool {
+    if !agent.is_worker {
+        return true;
+    }
+    scope_tag.is_some()
+        && !matches!(
+            reason,
+            RotationReason::ExplicitFresh | RotationReason::ScopeSwitched
+        )
+}
+
+fn is_resume_fallback_error(driver: Option<&dyn Driver>, message: &str) -> bool {
+    if let Some(driver) = driver {
+        match driver.classify_session_error(message) {
+            Some(SessionErrorClass::InvalidOrExpiredSession) => return true,
+            Some(
+                SessionErrorClass::IncompatibleModelOrAgent | SessionErrorClass::RateLimitOrQuota,
+            ) => return false,
+            _ => {}
+        }
+    }
+    let lower = message.to_ascii_lowercase();
+    lower.contains("runtime exited before emitting session_id")
+        || lower.contains("runtime exited before completing the turn")
+        || lower.contains("runtime turn ended: failed")
+        || lower.contains("write pre-session initial prompt")
+        || lower.contains("write initial prompt")
+        || lower.contains("broken pipe")
+        || lower.contains("session_id timeout")
+}
+
+fn truncate_preview(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    let count = trimmed.chars().count();
+    if count <= max_chars {
+        return trimmed.to_owned();
+    }
+    let take = max_chars.saturating_sub(3);
+    let mut out: String = trimmed.chars().take(take).collect();
+    out.push_str("...");
+    out
+}
+
+async fn record_binding_turn_outcome(
+    store: &Store,
+    agent: &Agent,
+    scope_key: &str,
+    scope_tag: Option<&str>,
+    config_digest: &str,
+    failed: bool,
+    context_pct: Option<u8>,
+) {
+    let policy = policy_for_agent(agent, scope_tag);
+    let binding = store.get_session_binding(agent.id, scope_key).await.ok().flatten();
+    let mut snapshot =
+        build_health_snapshot(binding.as_ref(), config_digest, scope_tag, chrono::Utc::now());
+    snapshot.turn_count = snapshot.turn_count.saturating_add(1);
+    let decision = evaluate_session_lifecycle(
+        &snapshot,
+        &policy,
+        SessionLifecycleEvent::TurnFinished {
+            failed,
+            context_pct,
+        },
+    );
+    let pending_reason = match decision {
+        SessionLifecycleDecision::RotateFresh { reason } => Some(reason.as_str()),
+        _ => None,
+    };
+    if let Err(error) = store
+        .mark_session_binding_turn_outcome(
+            agent.id,
+            scope_key,
+            failed,
+            context_pct,
+            pending_reason,
+        )
+        .await
+    {
+        tracing::warn!(agent_id = %agent.id, scope_key, %error, "failed to record session binding turn outcome");
+    }
 }
 
 fn completed_turn_result(
@@ -4231,7 +5181,7 @@ done"#,
         assert!(reply.contains("redirectable"));
 
         let fork = service
-            .fork(&agent, "context_reset: test")
+            .fork(&agent, "natural breakpoint")
             .await
             .expect("thread fork");
         assert!(fork.native);
@@ -4455,5 +5405,630 @@ done"#,
             .await
             .expect("recovery probe");
         assert_eq!(probe.result, "no_state");
+    }
+
+    struct LifecycleTestDriver {
+        name: &'static str,
+        spawn_count: Arc<AtomicUsize>,
+        fork_count: Arc<AtomicUsize>,
+        seen_resumes: Arc<StdMutex<Vec<Option<String>>>>,
+        seen_inputs: Arc<StdMutex<Vec<String>>>,
+        reject_resumes: Arc<std::sync::atomic::AtomicBool>,
+        include_cache_tokens: bool,
+        fail_next_turn: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait]
+    impl Driver for LifecycleTestDriver {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn mcp_tool_prefix(&self) -> &str {
+            "mcp__chat__"
+        }
+
+        fn requires_initial_prompt(&self) -> bool {
+            true
+        }
+
+        fn supports_work_dir(&self) -> bool {
+            true
+        }
+
+        fn busy_delivery_mode(&self) -> BusyDeliveryMode {
+            BusyDeliveryMode::Direct
+        }
+
+        fn env_propagation(&self) -> EnvPropagation {
+            EnvPropagation::Inherit
+        }
+
+        fn skill_compatibility(&self) -> SkillCompatibility {
+            SkillCompatibility::Supported
+        }
+
+        fn context_window_tokens(&self) -> Option<u32> {
+            Some(1_000)
+        }
+
+        fn context_occupancy_tokens(
+            &self,
+            input_tokens: u64,
+            cache_creation_tokens: u64,
+            cache_read_tokens: u64,
+        ) -> u64 {
+            input_tokens + cache_creation_tokens + cache_read_tokens
+        }
+
+        fn supports_thread_fork(&self) -> bool {
+            true
+        }
+
+        fn supports_turn_cancel(&self) -> bool {
+            true
+        }
+
+        fn prepare_workspace(
+            &self,
+            _work_dir: &Path,
+            _config: &DriverAgentConfig,
+            _agent_id: &str,
+            _system_prompt: &str,
+        ) -> Result<(), DriverError> {
+            Ok(())
+        }
+
+        fn spawn(&self, cfg: &SpawnConfig) -> Result<tokio::process::Child, DriverError> {
+            let spawn_idx = self.spawn_count.fetch_add(1, Ordering::Relaxed) + 1;
+            let resume = cfg.resume_session.map(str::to_owned);
+            self.seen_resumes
+                .lock()
+                .expect("seen_resumes")
+                .push(resume.clone());
+
+            if resume.is_some() && self.reject_resumes.load(Ordering::Acquire) {
+                return Command::new("/bin/sh")
+                    .arg("-c")
+                    .arg("printf 'error:No conversation found with session ID\\n'; exit 1")
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .kill_on_drop(true)
+                    .spawn()
+                    .map_err(DriverError::Io);
+            }
+
+            let session_id = resume.unwrap_or_else(|| format!("sess-{spawn_idx}"));
+            let script = format!(
+                "printf 'session:%s\\n' '{session_id}'; while IFS= read -r line; do printf 'text:%s\\n' \"$line\"; printf 'turn\\n'; done"
+            );
+            Command::new("/bin/sh")
+                .arg("-c")
+                .arg(script)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .map_err(DriverError::Io)
+        }
+
+        fn parse_event(&self, line: &str) -> Vec<DriverEvent> {
+            if let Some(sid) = line.strip_prefix("session:") {
+                vec![DriverEvent::SessionStarted {
+                    session_id: sid.to_owned(),
+                }]
+            } else if let Some(err) = line.strip_prefix("error:") {
+                vec![DriverEvent::Error {
+                    message: err.to_owned(),
+                    code: None,
+                    severity: None,
+                    http_status: None,
+                }]
+            } else if let Some(text) = line.strip_prefix("text:") {
+                let decoded = text.replace("\\n", "\n");
+                if decoded.contains("task alpha crash") {
+                    self.fail_next_turn.store(true, Ordering::Release);
+                }
+                self.seen_inputs.lock().expect("seen_inputs").push(decoded.clone());
+                vec![DriverEvent::TextDelta { text: decoded }]
+            } else if line == "turn" {
+                let failed = self.fail_next_turn.swap(false, Ordering::AcqRel);
+                let (input, cache_create, cache_read) = if self.include_cache_tokens {
+                    (100, 300, 550)
+                } else {
+                    (100, 0, 0)
+                };
+                vec![DriverEvent::TurnEnd {
+                    status: if failed {
+                        TurnStatus::Failed
+                    } else {
+                        TurnStatus::Completed
+                    },
+                    input_tokens: input,
+                    output_tokens: 10,
+                    cost_usd: 0.01,
+                    cache_creation_tokens: cache_create,
+                    cache_read_tokens: cache_read,
+                    context_window_tokens: 1_000,
+                }]
+            } else {
+                Vec::new()
+            }
+        }
+
+        fn encode_stdin_message(
+            &self,
+            text: &str,
+            _session_id: Option<&str>,
+            _mode: MessageMode,
+        ) -> Option<String> {
+            Some(encode_test_line(text))
+        }
+
+        async fn fork_thread(&self, _thread_id: &str) -> Result<String, DriverError> {
+            let n = self.fork_count.fetch_add(1, Ordering::Relaxed) + 1;
+            Ok(format!("native-fork-{n}"))
+        }
+
+        fn skill_search_paths(&self, _workspace: &Path) -> Vec<PathBuf> {
+            Vec::new()
+        }
+    }
+
+    #[tokio::test]
+    async fn context_reset_fork_never_calls_native_fork_and_injects_handoff() {
+        let temp = tempdir().expect("temp directory");
+        let _pid_guard = TestPidDirGuard::new(&temp.path().join("pids"));
+        let store = cocli_store::Store::in_memory().await.expect("store");
+        let channel = store.create_channel("chat").await.expect("channel");
+        let agent = store
+            .create_agent(
+                channel.id,
+                "assistant",
+                "lifecycle",
+                None,
+                cocli_store::AgentStatus::Running,
+            )
+            .await
+            .expect("agent");
+
+        let spawn_count = Arc::new(AtomicUsize::new(0));
+        let fork_count = Arc::new(AtomicUsize::new(0));
+        let seen_inputs = Arc::new(StdMutex::new(Vec::new()));
+        let mut registry = RuntimeRegistry::new();
+        registry.register(Arc::new(LifecycleTestDriver {
+            name: "lifecycle",
+            spawn_count: Arc::clone(&spawn_count),
+            fork_count: Arc::clone(&fork_count),
+            seen_resumes: Arc::new(StdMutex::new(Vec::new())),
+            seen_inputs: Arc::clone(&seen_inputs),
+            reject_resumes: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            include_cache_tokens: false,
+            fail_next_turn: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }));
+
+        let service = LocalRuntimeService::from_catalog(
+            registry,
+            RuntimeCatalog::default(),
+            LocalRuntimeConfig {
+                workspace_root: temp.path().join("workspaces"),
+                server_url: "http://127.0.0.1:8090".to_owned(),
+                auth_token: String::new(),
+                turn_timeout: Duration::from_secs(2),
+                turn_idle_timeout: Duration::from_secs(2),
+                turn_max_duration: Duration::from_secs(2),
+                watchdog_backoff: [Duration::from_millis(1); 5],
+                recovery_backoff: [Duration::from_millis(1); 5],
+            },
+        );
+        service.set_session_store(store.clone());
+
+        let m1 = store
+            .append_message(channel.id, None, cocli_store::MessageRole::User, "first turn")
+            .await
+            .expect("m1");
+        service.reply(&agent, &m1).await.expect("r1");
+        store
+            .set_working_state(agent.id, "Implementing Phase 1B", Some("chat"), Some(7), Some("run tests"))
+            .await
+            .expect("working state");
+
+        let fork = service
+            .fork(&agent, "context_reset: rotate cleanly")
+            .await
+            .expect("context reset fork");
+        assert!(!fork.native);
+        assert_eq!(fork_count.load(Ordering::Relaxed), 0);
+        assert_eq!(spawn_count.load(Ordering::Relaxed), 2);
+        assert_eq!(fork.fork_id, "sess-2");
+
+        let m2 = store
+            .append_message(channel.id, None, cocli_store::MessageRole::User, "second turn")
+            .await
+            .expect("m2");
+        let reply2 = service.reply(&agent, &m2).await.expect("r2");
+        assert!(reply2.contains("<session_handoff mode=\"conversation_resume\" reason=\"explicit_reset\">"));
+        assert!(reply2.contains("Implementing Phase 1B"));
+        assert!(reply2.contains("first turn"));
+    }
+
+    #[tokio::test]
+    async fn parked_binding_resumes_and_falls_back_once_when_rejected() {
+        let temp = tempdir().expect("temp directory");
+        let _pid_guard = TestPidDirGuard::new(&temp.path().join("pids"));
+        let store = cocli_store::Store::in_memory().await.expect("store");
+        let channel = store.create_channel("chat").await.expect("channel");
+        let agent = store
+            .create_agent(
+                channel.id,
+                "assistant",
+                "lifecycle",
+                None,
+                cocli_store::AgentStatus::Running,
+            )
+            .await
+            .expect("agent");
+
+        let spawn_count = Arc::new(AtomicUsize::new(0));
+        let seen_resumes = Arc::new(StdMutex::new(Vec::new()));
+        let reject_resumes = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut registry = RuntimeRegistry::new();
+        registry.register(Arc::new(LifecycleTestDriver {
+            name: "lifecycle",
+            spawn_count: Arc::clone(&spawn_count),
+            fork_count: Arc::new(AtomicUsize::new(0)),
+            seen_resumes: Arc::clone(&seen_resumes),
+            seen_inputs: Arc::new(StdMutex::new(Vec::new())),
+            reject_resumes: Arc::clone(&reject_resumes),
+            include_cache_tokens: false,
+            fail_next_turn: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }));
+
+        let config = LocalRuntimeConfig {
+            workspace_root: temp.path().join("workspaces"),
+            server_url: "http://127.0.0.1:8090".to_owned(),
+            auth_token: String::new(),
+            turn_timeout: Duration::from_secs(2),
+            turn_idle_timeout: Duration::from_secs(2),
+            turn_max_duration: Duration::from_secs(2),
+            watchdog_backoff: [Duration::from_millis(1); 5],
+            recovery_backoff: [Duration::from_millis(1); 5],
+        };
+
+        // First service parks session cleanly on stop.
+        let svc1 = LocalRuntimeService::from_catalog(
+            RuntimeRegistry::new(),
+            RuntimeCatalog::default(),
+            config.clone(),
+        );
+        drop(svc1);
+
+        let service = LocalRuntimeService::from_catalog(
+            registry,
+            RuntimeCatalog::default(),
+            config,
+        );
+        service.set_session_store(store.clone());
+
+        let m1 = store
+            .append_message(channel.id, None, cocli_store::MessageRole::User, "hello")
+            .await
+            .expect("m1");
+        service.reply(&agent, &m1).await.expect("r1");
+        service.stop(agent.id).await.expect("stop");
+
+        let binding = store
+            .get_session_binding(agent.id, "chat")
+            .await
+            .expect("binding")
+            .expect("exists");
+        assert_eq!(binding.status, cocli_store::SessionBindingStatus::Parked);
+        assert_eq!(binding.cli_session_id.as_deref(), Some("sess-1"));
+
+        // Successful --resume reuses sess-1.
+        let m2 = store
+            .append_message(channel.id, None, cocli_store::MessageRole::User, "resume ok")
+            .await
+            .expect("m2");
+        let r2 = service.reply(&agent, &m2).await.expect("r2");
+        assert!(!r2.contains("<session_handoff"));
+        assert_eq!(
+            seen_resumes.lock().expect("resumes").as_slice(),
+            [None, Some("sess-1".to_owned())]
+        );
+
+        // Stop again (parks sess-1), then force resume rejection -> single transparent fallback.
+        service.stop(agent.id).await.expect("stop 2");
+        reject_resumes.store(true, Ordering::Release);
+        let m3 = store
+            .append_message(channel.id, None, cocli_store::MessageRole::User, "resume fails")
+            .await
+            .expect("m3");
+        let r3 = service.reply(&agent, &m3).await.expect("r3 fallback");
+        assert!(r3.contains("<session_handoff mode=\"conversation_resume\" reason=\"resume_rejected\">"));
+        assert_eq!(spawn_count.load(Ordering::Relaxed), 4);
+        let binding_after = store
+            .get_session_binding(agent.id, "chat")
+            .await
+            .expect("binding")
+            .expect("exists");
+        assert_eq!(binding_after.status, cocli_store::SessionBindingStatus::Active);
+        assert_eq!(binding_after.cli_session_id.as_deref(), Some("sess-4"));
+        assert_eq!(binding_after.turn_count, 1);
+    }
+
+    #[tokio::test]
+    async fn context_occupancy_rotates_on_next_delivery_with_handoff() {
+        let temp = tempdir().expect("temp directory");
+        let _pid_guard = TestPidDirGuard::new(&temp.path().join("pids"));
+        let store = cocli_store::Store::in_memory().await.expect("store");
+        let channel = store.create_channel("chat").await.expect("channel");
+        let agent = store
+            .create_agent(
+                channel.id,
+                "assistant",
+                "lifecycle",
+                None,
+                cocli_store::AgentStatus::Running,
+            )
+            .await
+            .expect("agent");
+
+        let spawn_count = Arc::new(AtomicUsize::new(0));
+        let mut registry = RuntimeRegistry::new();
+        registry.register(Arc::new(LifecycleTestDriver {
+            name: "lifecycle",
+            spawn_count: Arc::clone(&spawn_count),
+            fork_count: Arc::new(AtomicUsize::new(0)),
+            seen_resumes: Arc::new(StdMutex::new(Vec::new())),
+            seen_inputs: Arc::new(StdMutex::new(Vec::new())),
+            reject_resumes: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            include_cache_tokens: true, // 100 + 300 + 550 = 950 / 1000 = 95% >= 90%
+            fail_next_turn: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }));
+
+        let service = LocalRuntimeService::from_catalog(
+            registry,
+            RuntimeCatalog::default(),
+            LocalRuntimeConfig {
+                workspace_root: temp.path().join("workspaces"),
+                server_url: "http://127.0.0.1:8090".to_owned(),
+                auth_token: String::new(),
+                turn_timeout: Duration::from_secs(2),
+                turn_idle_timeout: Duration::from_secs(2),
+                turn_max_duration: Duration::from_secs(2),
+                watchdog_backoff: [Duration::from_millis(1); 5],
+                recovery_backoff: [Duration::from_millis(1); 5],
+            },
+        );
+        service.set_session_store(store.clone());
+
+        let m1 = store
+            .append_message(channel.id, None, cocli_store::MessageRole::User, "heavy prompt")
+            .await
+            .expect("m1");
+        let r1 = service.reply(&agent, &m1).await.expect("r1");
+        assert!(!r1.contains("<session_handoff"));
+
+        let binding = store
+            .get_session_binding(agent.id, "chat")
+            .await
+            .expect("binding")
+            .expect("exists");
+        assert_eq!(binding.last_context_pct, Some(95));
+        assert_eq!(
+            binding.pending_rotate_reason.as_deref(),
+            Some("context_pressure")
+        );
+
+        let m2 = store
+            .append_message(channel.id, None, cocli_store::MessageRole::User, "next prompt")
+            .await
+            .expect("m2");
+        let r2 = service.reply(&agent, &m2).await.expect("r2");
+        assert_eq!(spawn_count.load(Ordering::Relaxed), 2);
+        assert!(r2.contains("<session_handoff mode=\"conversation_resume\" reason=\"context_pressure\">"));
+    }
+
+    #[tokio::test]
+    async fn worker_slot_isolates_sources_rotates_on_failure_and_explicit_fresh() {
+        let temp = tempdir().expect("temp directory");
+        let _pid_guard = TestPidDirGuard::new(&temp.path().join("pids"));
+        let store = cocli_store::Store::in_memory().await.expect("store");
+        let channel = store.create_channel("main").await.expect("channel");
+        let assistant = store
+            .create_agent(
+                channel.id,
+                "chief",
+                "lifecycle",
+                None,
+                cocli_store::AgentStatus::Running,
+            )
+            .await
+            .expect("assistant");
+        let worker = store
+            .ensure_worker_agent(
+                assistant.id,
+                "lifecycle",
+                temp.path().to_str().expect("utf8"),
+                None,
+                "accept_edits",
+            )
+            .await
+            .expect("worker");
+
+        let spawn_count = Arc::new(AtomicUsize::new(0));
+        let fail_next_turn = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut registry = RuntimeRegistry::new();
+        registry.register(Arc::new(LifecycleTestDriver {
+            name: "lifecycle",
+            spawn_count: Arc::clone(&spawn_count),
+            fork_count: Arc::new(AtomicUsize::new(0)),
+            seen_resumes: Arc::new(StdMutex::new(Vec::new())),
+            seen_inputs: Arc::new(StdMutex::new(Vec::new())),
+            reject_resumes: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            include_cache_tokens: false,
+            fail_next_turn: Arc::clone(&fail_next_turn),
+        }));
+
+        let service = LocalRuntimeService::from_catalog(
+            registry,
+            RuntimeCatalog::default(),
+            LocalRuntimeConfig {
+                workspace_root: temp.path().join("workspaces"),
+                server_url: "http://127.0.0.1:8090".to_owned(),
+                auth_token: String::new(),
+                turn_timeout: Duration::from_secs(2),
+                turn_idle_timeout: Duration::from_secs(2),
+                turn_max_duration: Duration::from_secs(2),
+                watchdog_backoff: [Duration::from_millis(1); 5],
+                recovery_backoff: [Duration::from_millis(1); 5],
+            },
+        );
+        service.set_session_store(store.clone());
+
+        let d1 = store
+            .create_work_dispatch(cocli_store::NewWorkDispatch {
+                assistant_agent_id: assistant.id,
+                worker_agent_id: worker.id,
+                runtime: "lifecycle".to_owned(),
+                dir: temp.path().to_string_lossy().into_owned(),
+                brief: "task alpha 1".to_owned(),
+                source: Some("alpha".to_owned()),
+                permission_mode: "accept_edits".to_owned(),
+                session_mode: "auto".to_owned(),
+            })
+            .await
+            .expect("d1");
+        let wch = store
+            .ensure_direct_channel_for_agent(worker.id)
+            .await
+            .expect("wch");
+        let m1 = store
+            .append_message(wch.id, None, cocli_store::MessageRole::User, "task alpha 1")
+            .await
+            .expect("m1");
+        let r1 = service
+            .reply_with_options(
+                &worker,
+                &m1,
+                ReplyOptions {
+                    scope_tag: Some("alpha".to_owned()),
+                    force_fresh: false,
+                    session_mode: Some("auto".to_owned()),
+                },
+            )
+            .await
+            .expect("r1");
+        assert!(!r1.contains("<session_handoff"));
+        store
+            .claim_next_work_dispatch()
+            .await
+            .expect("claim");
+        store
+            .finish_work_dispatch(
+                d1.id,
+                cocli_store::WorkDispatchStatus::Done,
+                Some("alpha 1 finished"),
+                None,
+                None,
+            )
+            .await
+            .expect("finish d1");
+
+        // Switch to source "beta": parks "work:alpha", spawns new session with ZERO handoff.
+        let m2 = store
+            .append_message(wch.id, None, cocli_store::MessageRole::User, "task beta 1")
+            .await
+            .expect("m2");
+        let r2 = service
+            .reply_with_options(
+                &worker,
+                &m2,
+                ReplyOptions {
+                    scope_tag: Some("beta".to_owned()),
+                    force_fresh: false,
+                    session_mode: Some("auto".to_owned()),
+                },
+            )
+            .await
+            .expect("r2");
+        assert_eq!(spawn_count.load(Ordering::Relaxed), 2);
+        assert!(!r2.contains("<session_handoff"));
+        assert!(!r2.contains("alpha 1 finished"));
+
+        let alpha_binding = store
+            .get_session_binding(worker.id, "work:alpha")
+            .await
+            .expect("alpha")
+            .expect("exists");
+        assert_eq!(alpha_binding.status, cocli_store::SessionBindingStatus::Parked);
+
+        // Explicit fresh on beta rotates without handoff.
+        let m3 = store
+            .append_message(wch.id, None, cocli_store::MessageRole::User, "task beta fresh")
+            .await
+            .expect("m3");
+        let r3 = service
+            .reply_with_options(
+                &worker,
+                &m3,
+                ReplyOptions {
+                    scope_tag: Some("beta".to_owned()),
+                    force_fresh: true,
+                    session_mode: Some("fresh".to_owned()),
+                },
+            )
+            .await
+            .expect("r3");
+        assert_eq!(spawn_count.load(Ordering::Relaxed), 3);
+        assert!(!r3.contains("<session_handoff"));
+
+        // Fail a turn on alpha -> worker tainted -> next alpha turn rotates with WorkRecap handoff.
+        let m4 = store
+            .append_message(wch.id, None, cocli_store::MessageRole::User, "task alpha crash")
+            .await
+            .expect("m4");
+        let err = service
+            .reply_with_options(
+                &worker,
+                &m4,
+                ReplyOptions {
+                    scope_tag: Some("alpha".to_owned()),
+                    force_fresh: false,
+                    session_mode: Some("auto".to_owned()),
+                },
+            )
+            .await
+            .expect_err("must fail");
+        assert!(err.to_string().contains("Failed"));
+
+        let alpha_tainted = store
+            .get_session_binding(worker.id, "work:alpha")
+            .await
+            .expect("alpha")
+            .expect("exists");
+        assert!(alpha_tainted.tainted);
+
+        let m5 = store
+            .append_message(wch.id, None, cocli_store::MessageRole::User, "task alpha recover")
+            .await
+            .expect("m5");
+        let r5 = service
+            .reply_with_options(
+                &worker,
+                &m5,
+                ReplyOptions {
+                    scope_tag: Some("alpha".to_owned()),
+                    force_fresh: false,
+                    session_mode: Some("auto".to_owned()),
+                },
+            )
+            .await
+            .expect("r5");
+        assert!(r5.contains("<session_handoff mode=\"work_recap\" reason=\"tainted\">"));
+        assert!(r5.contains("alpha 1 finished"));
     }
 }

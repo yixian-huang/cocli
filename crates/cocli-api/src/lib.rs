@@ -901,6 +901,18 @@ pub enum RuntimeError {
     NotFound(String),
 }
 
+/// Per-delivery lifecycle hints passed from callers like `work.dispatch`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReplyOptions {
+    /// Optional scope tag (for example `work_dispatch.source`) used to
+    /// partition or detect scope switches on worker slots.
+    pub scope_tag: Option<String>,
+    /// Whether the caller explicitly requested a fresh underlying session.
+    pub force_fresh: bool,
+    /// Optional session mode (`"auto"`, `"fresh"`, `"reuse"`).
+    pub session_mode: Option<String>,
+}
+
 /// Runtime-neutral boundary used by the local product loop.
 #[async_trait]
 pub trait RuntimeService: Send + Sync {
@@ -912,6 +924,9 @@ pub trait RuntimeService: Send + Sync {
 
     /// Installs the scoped bridge-token provider after local storage opens.
     fn set_bridge_token_provider(&self, _provider: Arc<dyn RuntimeBridgeTokenProvider>) {}
+
+    /// Installs the local SQLite store for session bindings and deterministic handoff assembly.
+    fn set_session_store(&self, _store: Store) {}
 
     /// Installs the best-effort live execution event sink.
     fn set_live_event_sink(&self, _sink: Arc<dyn LiveEventSink>) {}
@@ -944,6 +959,36 @@ pub trait RuntimeService: Send + Sync {
     ) -> Result<String, RuntimeError> {
         drop(accepted);
         self.reply(agent, message).await
+    }
+
+    /// Delivers a user message with explicit session lifecycle options.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when the runtime cannot complete delivery.
+    async fn reply_with_options(
+        &self,
+        agent: &Agent,
+        message: &Message,
+        _options: ReplyOptions,
+    ) -> Result<String, RuntimeError> {
+        self.reply(agent, message).await
+    }
+
+    /// Delivers a user message with explicit session lifecycle options and
+    /// signals `accepted` once the runtime has taken the message into a turn.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when the runtime cannot complete delivery.
+    async fn reply_tracked_with_options(
+        &self,
+        agent: &Agent,
+        message: &Message,
+        accepted: oneshot::Sender<()>,
+        _options: ReplyOptions,
+    ) -> Result<String, RuntimeError> {
+        self.reply_tracked(agent, message, accepted).await
     }
 
     /// Ensures a live local session exists for an agent.
@@ -1718,6 +1763,14 @@ fn router_with_delivery_config_and_live_events(
         .route(
             "/api/bridge/agents/:agent_id/memory/move",
             post(bridge_move_memory_topic),
+        )
+        .route(
+            "/api/bridge/agents/:agent_id/self/status",
+            get(bridge_self_status),
+        )
+        .route(
+            "/api/bridge/agents/:agent_id/self/fork",
+            post(bridge_self_fork),
         )
         .route(
             "/api/bridge/agents/:agent_id/doctor",
@@ -4173,6 +4226,39 @@ async fn bridge_set_working_state(
 #[derive(Serialize)]
 struct BridgeClearWorkingStateResponse {
     cleared: bool,
+}
+
+#[derive(Serialize)]
+struct BridgeSelfStatusResponse {
+    #[serde(flatten)]
+    runtime: RuntimeSessionStatus,
+    session_bindings: Vec<cocli_store::AgentSessionBinding>,
+}
+
+async fn bridge_self_status(
+    State(state): State<AppState>,
+    Path(agent_id): Path<Uuid>,
+) -> Result<Json<BridgeSelfStatusResponse>, ApiError> {
+    let agent = require_agent(&state.store, agent_id).await?;
+    let runtime = state.runtime.status(&agent).await?;
+    let session_bindings = state.store.list_agent_session_bindings(agent_id).await?;
+    Ok(Json(BridgeSelfStatusResponse {
+        runtime,
+        session_bindings,
+    }))
+}
+
+async fn bridge_self_fork(
+    State(state): State<AppState>,
+    Path(agent_id): Path<Uuid>,
+    request: Option<Json<ForkThreadRequest>>,
+) -> Result<Json<RuntimeForkResult>, ApiError> {
+    let agent = require_agent(&state.store, agent_id).await?;
+    let reason = request
+        .as_ref()
+        .map(|Json(request)| request.reason.trim())
+        .unwrap_or_default();
+    Ok(Json(state.runtime.fork(&agent, reason).await?))
 }
 
 async fn bridge_clear_working_state(

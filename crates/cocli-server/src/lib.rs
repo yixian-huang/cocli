@@ -84,9 +84,8 @@ impl Server {
         tokio::fs::create_dir_all(&config.data_dir).await?;
         let listener = TcpListener::bind(config.bind).await?;
         let store = Store::open(database_path(&config.data_dir)).await?;
-        store
-            .close_stale_agent_sessions("process_restart", chrono::Utc::now())
-            .await?;
+        store.reconcile_session_bindings_on_startup().await?;
+        runtime.set_session_store(store.clone());
         runtime.set_history_sink(Arc::new(SqliteRuntimeHistorySink::new(store.clone())));
         runtime
             .set_knowledge_provider(Arc::new(SqliteRuntimeKnowledgeProvider::new(store.clone())));

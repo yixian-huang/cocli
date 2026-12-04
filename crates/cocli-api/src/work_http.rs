@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 use crate::{
     non_empty, require_agent, validate_agent_execution_config, ApiError, AppState,
-    DeliveryCoordinator, LiveEvent, LiveEventSink, RuntimeService,
+    DeliveryCoordinator, LiveEvent, LiveEventSink, ReplyOptions, RuntimeService,
 };
 
 const WORK_POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -275,7 +275,15 @@ impl WorkDispatchCoordinator {
 
         let reply = self
             .runtime
-            .reply(&worker, &worker_message)
+            .reply_with_options(
+                &worker,
+                &worker_message,
+                ReplyOptions {
+                    scope_tag: dispatch.source.clone(),
+                    force_fresh: dispatch.session_mode == "fresh",
+                    session_mode: Some(dispatch.session_mode.clone()),
+                },
+            )
             .await
             .map_err(|error| error.to_string())?;
 
@@ -459,6 +467,8 @@ pub(crate) struct CreateWorkDispatchRequest {
     pub(crate) model: Option<String>,
     #[serde(default)]
     pub(crate) permission_mode: Option<String>,
+    #[serde(default)]
+    pub(crate) session: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -654,6 +664,7 @@ async fn enqueue_work_dispatch(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_owned);
+    let session_mode = parse_session_mode(request.session.as_deref())?;
 
     let worker = state
         .store
@@ -676,11 +687,26 @@ async fn enqueue_work_dispatch(
             brief: brief.to_owned(),
             source,
             permission_mode: permission_mode.as_str().to_owned(),
+            session_mode,
         })
         .await?;
 
     state.work.notify_new_dispatch(&dispatch).await;
     Ok(dispatch)
+}
+
+fn parse_session_mode(raw: Option<&str>) -> Result<String, ApiError> {
+    match raw.map(str::trim).filter(|value| !value.is_empty()) {
+        None => Ok("auto".to_owned()),
+        Some(value) => match value.to_ascii_lowercase().as_str() {
+            "auto" => Ok("auto".to_owned()),
+            "fresh" => Ok("fresh".to_owned()),
+            "reuse" => Ok("reuse".to_owned()),
+            _ => Err(ApiError::bad_request(format!(
+                "unsupported work dispatch session mode: {value} (expected auto, fresh, or reuse)"
+            ))),
+        },
+    }
 }
 
 fn parse_work_status_filter(status: Option<&str>) -> Result<Option<WorkDispatchStatus>, ApiError> {

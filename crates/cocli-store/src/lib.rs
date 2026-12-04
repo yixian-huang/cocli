@@ -47,6 +47,10 @@ pub use skill_governance::{
     SkillGovernanceVerifyStatus, SkillGovernanceWorkspaceLockfile, SkillLockSnapshot, SkillProfile,
     SkillProfileBinding,
 };
+mod session_bindings;
+pub use session_bindings::{
+    AgentSessionBinding, SessionBindingStatus, SessionReconciliationReport, UpsertSessionBinding,
+};
 mod work;
 pub use work::{
     CancelWorkDispatchOutcome, NewWorkDispatch, WorkDispatch, WorkDispatchFilter,
@@ -59,7 +63,7 @@ pub use workspace::{
 };
 
 /// Latest SQLite schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: i64 = 23;
+pub const CURRENT_SCHEMA_VERSION: i64 = 24;
 
 /// Errors returned by the local SQLite store.
 #[derive(Debug, thiserror::Error)]
@@ -4118,6 +4122,11 @@ async fn apply_schema(pool: &SqlitePool) -> Result<(), sqlx_core::Error> {
             "work_dispatches_and_assistant",
             include_str!("../migrations/0023_work_dispatches_and_assistant.sql"),
         ),
+        (
+            24,
+            "agent_session_bindings",
+            include_str!("../migrations/0024_agent_session_bindings.sql"),
+        ),
     ] {
         let applied_name: Option<String> =
             query_scalar("SELECT name FROM cocli_schema_migrations WHERE version = ?")
@@ -4258,6 +4267,9 @@ async fn sanitize_portable_state(
         .execute(&mut *transaction)
         .await?;
     query("DELETE FROM agent_working_state")
+        .execute(&mut *transaction)
+        .await?;
+    query("DELETE FROM agent_session_bindings")
         .execute(&mut *transaction)
         .await?;
     query("UPDATE agents SET status = 'stopped' WHERE status = 'running'")

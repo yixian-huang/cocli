@@ -542,7 +542,7 @@ mod tests {
             .await
             .expect("bundle should be created");
         assert_eq!(manifest.schema_version, CURRENT_SCHEMA_VERSION);
-        assert_eq!(CURRENT_SCHEMA_VERSION, 23);
+        assert_eq!(CURRENT_SCHEMA_VERSION, 24);
         assert_eq!(manifest.inventory.schema_version, CURRENT_SCHEMA_VERSION);
         assert_eq!(manifest.inventory.channels, 1);
         assert_eq!(manifest.inventory.agents, 1);

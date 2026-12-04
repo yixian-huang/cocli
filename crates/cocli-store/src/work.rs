@@ -65,6 +65,8 @@ pub struct WorkDispatch {
     pub brief: String,
     pub source: Option<String>,
     pub permission_mode: String,
+    #[serde(rename = "session")]
+    pub session_mode: String,
     pub status: WorkDispatchStatus,
     pub result_summary: Option<String>,
     pub result_message_id: Option<Uuid>,
@@ -84,6 +86,7 @@ pub struct NewWorkDispatch {
     pub brief: String,
     pub source: Option<String>,
     pub permission_mode: String,
+    pub session_mode: String,
 }
 
 /// Filter criteria for listing work dispatches.
@@ -306,6 +309,7 @@ impl Store {
         &self,
         input: NewWorkDispatch,
     ) -> Result<WorkDispatch, StoreError> {
+        let session_mode = normalized_session_mode(&input.session_mode);
         let dispatch = WorkDispatch {
             id: Uuid::new_v4(),
             assistant_agent_id: input.assistant_agent_id,
@@ -315,6 +319,7 @@ impl Store {
             brief: input.brief,
             source: input.source,
             permission_mode: input.permission_mode,
+            session_mode,
             status: WorkDispatchStatus::Queued,
             result_summary: None,
             result_message_id: None,
@@ -326,9 +331,9 @@ impl Store {
         query(
             "INSERT INTO work_dispatches \
              (id, assistant_agent_id, worker_agent_id, runtime, dir, brief, source, \
-              permission_mode, status, result_summary, result_message_id, error_detail, \
+              permission_mode, session_mode, status, result_summary, result_message_id, error_detail, \
               created_at, started_at, finished_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, NULL, NULL)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, NULL, NULL)",
         )
         .bind(dispatch.id)
         .bind(dispatch.assistant_agent_id)
@@ -338,6 +343,7 @@ impl Store {
         .bind(&dispatch.brief)
         .bind(&dispatch.source)
         .bind(&dispatch.permission_mode)
+        .bind(&dispatch.session_mode)
         .bind(dispatch.status.as_str())
         .bind(dispatch.created_at)
         .execute(&self.pool)
@@ -352,7 +358,7 @@ impl Store {
     ) -> Result<Option<WorkDispatch>, StoreError> {
         let row = query(
             "SELECT id, assistant_agent_id, worker_agent_id, runtime, dir, brief, source, \
-             permission_mode, status, result_summary, result_message_id, error_detail, \
+             permission_mode, session_mode, status, result_summary, result_message_id, error_detail, \
              created_at, started_at, finished_at \
              FROM work_dispatches WHERE id = ?",
         )
@@ -360,6 +366,30 @@ impl Store {
         .fetch_optional(&self.pool)
         .await?;
         row.map(work_dispatch_from_row).transpose()
+    }
+
+    /// Lists recent finished work dispatches for a `(worker_agent_id, source)` slot, newest first.
+    pub async fn list_recent_worker_dispatches_for_source(
+        &self,
+        worker_agent_id: Uuid,
+        source: &str,
+        limit: i64,
+    ) -> Result<Vec<WorkDispatch>, StoreError> {
+        let rows = query(
+            "SELECT id, assistant_agent_id, worker_agent_id, runtime, dir, brief, source, \
+             permission_mode, session_mode, status, result_summary, result_message_id, error_detail, \
+             created_at, started_at, finished_at \
+             FROM work_dispatches \
+             WHERE worker_agent_id = ? AND source = ? AND status IN ('done', 'failed', 'cancelled') \
+             ORDER BY created_at DESC, id DESC \
+             LIMIT ?",
+        )
+        .bind(worker_agent_id)
+        .bind(source)
+        .bind(limit.clamp(1, 20))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(work_dispatch_from_row).collect()
     }
 
     /// Lists work dispatches matching the filter, newest first.
@@ -375,7 +405,7 @@ impl Store {
         let status_str = filter.status.map(WorkDispatchStatus::as_str);
         let rows = query(
             "SELECT id, assistant_agent_id, worker_agent_id, runtime, dir, brief, source, \
-             permission_mode, status, result_summary, result_message_id, error_detail, \
+             permission_mode, session_mode, status, result_summary, result_message_id, error_detail, \
              created_at, started_at, finished_at \
              FROM work_dispatches \
              WHERE (? IS NULL OR assistant_agent_id = ?) \
@@ -435,7 +465,7 @@ impl Store {
 
         let row = query(
             "SELECT id, assistant_agent_id, worker_agent_id, runtime, dir, brief, source, \
-             permission_mode, status, result_summary, result_message_id, error_detail, \
+             permission_mode, session_mode, status, result_summary, result_message_id, error_detail, \
              created_at, started_at, finished_at \
              FROM work_dispatches WHERE id = ?",
         )
@@ -486,7 +516,7 @@ impl Store {
         let mut tx = self.pool.begin().await?;
         let existing = query(
             "SELECT id, assistant_agent_id, worker_agent_id, runtime, dir, brief, source, \
-             permission_mode, status, result_summary, result_message_id, error_detail, \
+             permission_mode, session_mode, status, result_summary, result_message_id, error_detail, \
              created_at, started_at, finished_at \
              FROM work_dispatches WHERE id = ?",
         )
@@ -514,7 +544,7 @@ impl Store {
         .await?;
         let updated_row = query(
             "SELECT id, assistant_agent_id, worker_agent_id, runtime, dir, brief, source, \
-             permission_mode, status, result_summary, result_message_id, error_detail, \
+             permission_mode, session_mode, status, result_summary, result_message_id, error_detail, \
              created_at, started_at, finished_at \
              FROM work_dispatches WHERE id = ?",
         )
@@ -543,7 +573,7 @@ impl Store {
              SET status = 'failed', error_detail = ?, finished_at = ? \
              WHERE status = 'running' \
              RETURNING id, assistant_agent_id, worker_agent_id, runtime, dir, brief, source, \
-             permission_mode, status, result_summary, result_message_id, error_detail, \
+             permission_mode, session_mode, status, result_summary, result_message_id, error_detail, \
              created_at, started_at, finished_at",
         )
         .bind(reason)
@@ -554,8 +584,17 @@ impl Store {
     }
 }
 
+fn normalized_session_mode(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "fresh" => "fresh".to_owned(),
+        "reuse" => "reuse".to_owned(),
+        _ => "auto".to_owned(),
+    }
+}
+
 fn work_dispatch_from_row(row: SqliteRow) -> Result<WorkDispatch, StoreError> {
     let status_raw: String = row.try_get("status")?;
+    let session_mode: String = row.try_get("session_mode")?;
     Ok(WorkDispatch {
         id: row.try_get("id")?,
         assistant_agent_id: row.try_get("assistant_agent_id")?,
@@ -565,6 +604,7 @@ fn work_dispatch_from_row(row: SqliteRow) -> Result<WorkDispatch, StoreError> {
         brief: row.try_get("brief")?,
         source: row.try_get("source")?,
         permission_mode: row.try_get("permission_mode")?,
+        session_mode,
         status: WorkDispatchStatus::parse(&status_raw)?,
         result_summary: row.try_get("result_summary")?,
         result_message_id: row.try_get("result_message_id")?,

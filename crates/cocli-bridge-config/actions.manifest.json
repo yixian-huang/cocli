@@ -499,13 +499,14 @@
       "tier": "core",
       "section": "Work",
       "summary": "asynchronously dispatch work to a hidden runtime worker in an external directory and return the dispatch id immediately",
-      "example": "cocli work dispatch --runtime codex --dir /path/to/repo --brief \"...\" [--source \"...\"] [--permission-mode accept_edits|read_only]",
+      "example": "cocli work dispatch --runtime codex --dir /path/to/repo --brief \"...\" [--source \"...\"] [--session auto|fresh|reuse] [--permission-mode accept_edits|read_only]",
       "flags": [
         "--runtime",
         "--dir",
         "--brief",
         "--source",
         "--model",
+        "--session",
         "--permission-mode"
       ]
     },
